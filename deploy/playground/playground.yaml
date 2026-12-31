@@ -1,0 +1,97 @@
+# The playground: a ServiceAccount with exactly the rights the backend
+# needs, the Deployment (web UI and JSON API on port 8080) and a NodePort Service for it.
+# NO AUTHENTICATION: anyone who can reach the Service can delete the cluster's pods, so use it
+# only in a local cluster. `__NAMESPACE__`, `__IMAGE__` and `__NODE_PORT__` are replaced by up.sh.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: playground
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: playground
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["statefulsets", "deployments"]
+    verbs: ["get", "list"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    verbs: ["patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: playground
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: playground
+subjects:
+  - kind: ServiceAccount
+    name: playground
+    namespace: __NAMESPACE__
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: playground
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: playground
+  template:
+    metadata:
+      labels:
+        app: playground
+    spec:
+      serviceAccountName: playground
+      containers:
+        - name: playground
+          image: __IMAGE__
+          env:
+            - name: RATIONS_PLAYGROUND_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: RATIONS_PLAYGROUND_RELEASE
+              value: rations
+            - name: RATIONS_PLAYGROUND_RATIONS_ADDR
+              value: http://rations:50051
+            - name: RATIONS_PLAYGROUND_MINIO
+              value: minio
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: playground
+spec:
+  type: NodePort
+  selector:
+    app: playground
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      nodePort: __NODE_PORT__

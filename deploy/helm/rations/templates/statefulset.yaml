@@ -1,0 +1,9 @@
+{{- if lt (int .Values.partitions) 1 }}{{ fail "partitions must be at least 1" }}{{ end }}
+{{- if lt (int .Values.replicas) 1 }}{{ fail "replicas must be at least 1" }}{{ end }}
+{{- $layout := printf "%s-layout" (include "rations.fullname" .) }}
+{{- range $p := until (int .Values.partitions) }}
+{{- if gt $p 0 }}
+---
+{{- end }}
+{{ include "rations.partitionStatefulSet" (list $ $p $layout) }}
+{{- end }}

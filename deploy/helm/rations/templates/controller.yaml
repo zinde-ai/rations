@@ -1,0 +1,118 @@
+{{- $grow := default dict .Values.autoGrow }}
+{{- if $grow.enabled }}
+{{- $name := include "rations.fullname" . }}
+{{- $partitions := int .Values.partitions }}
+{{- $max := include "rations.maxPartitions" . }}
+{{- if lt (int $max) $partitions }}
+{{- fail (printf "autoGrow.maxPartitions (%s) must not be below partitions (%d)" $max $partitions) }}
+{{- end }}
+{{- /* Kubernetes gives each pod a label of at most 63 characters: the name of its StatefulSet and up to 11
+       more. */}}
+{{- $last := include "rations.partitionName" (list . (sub (int $max) 1)) }}
+{{- if gt (len $last) 52 }}
+{{- fail (printf "with autoGrow.maxPartitions %s there may be a StatefulSet %s, whose name has %d characters: with more than 52 Kubernetes starts no pod for it. Lower the maximum, or install under a shorter release name (or fullnameOverride)" $max $last (len $last)) }}
+{{- end }}
+{{- if regexMatch "^0+$" (toString .Values.server.memoryGuardPercent) }}
+{{- fail "autoGrow.enabled needs the memory guard: server.memoryGuardPercent must not be 0" }}
+{{- end }}
+{{- $account := include "rations.controllerAccount" . }}
+{{- $labels := include "rations.controllerLabels" (list . "controller") }}
+{{- if .Values.serviceAccount.create }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $account | quote }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- $labels | nindent 4 }}
+{{- end }}
+{{- if .Values.rbac.create }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-controller
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- $labels | nindent 4 }}
+rules:
+  # Kubernetes cannot limit `create` to the names of objects.
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["services", "configmaps"]
+    verbs: ["create"]
+  {{- /* An empty list of names would mean all of them. */}}
+  {{- if gt (int $max) $partitions }}
+  {{- $names := include "rations.partitionNames" (list . $partitions $max) }}
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    resourceNames: {{ $names }}
+    verbs: ["get", "patch"]
+  - apiGroups: [""]
+    resources: ["services"]
+    resourceNames: {{ $names }}
+    verbs: ["get", "patch"]
+  {{- end }}
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["{{ $name }}-layout", "{{ $name }}-slots", "{{ $name }}-partition-template", "{{ $name }}-layout-added"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["{{ $name }}-layout-added"]
+    verbs: ["update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-controller
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- $labels | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-controller
+subjects:
+  - kind: ServiceAccount
+    name: {{ $account | quote }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}-controller
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  replicas: 1
+  # Two would do no harm, but one is enough.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "rations.controllerSelector" (list . "controller") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- $labels | nindent 8 }}
+    spec:
+      {{- $args := list
+        (printf "--name=%s" $name)
+        (printf "--release=%s" .Release.Name)
+        (printf "--namespace=%s" .Release.Namespace)
+        (printf "--endpoint=http://%s:%d" $name (int .Values.port))
+        (printf "--max-partitions=%s" $max) }}
+      {{- with include "rations.growNumber" (list . "thresholdPercent" 100) }}
+      {{- $args = append $args (printf "--threshold-percent=%s" .) }}
+      {{- end }}
+      {{- with include "rations.growNumber" (list . "forSeconds" 999999999) }}
+      {{- $args = append $args (printf "--for-seconds=%s" .) }}
+      {{- end }}
+      {{- include "rations.controllerPodSpec" (list . $account $args) | nindent 6 }}
+{{- end }}

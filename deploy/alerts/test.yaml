@@ -1,0 +1,157 @@
+# What the alerts of rations.yaml say of made-up metrics: `promtool test rules`, run by test.sh.
+rule_files:
+  - rations.yaml
+evaluation_interval: 15s
+
+tests:
+  - name: a partition is nearly full
+    interval: 15s
+    input_series:
+      # Partition 0 frees memory, partition 1 does not. The other pod of partition 1 led before.
+      - series: rations_partition_nearly_full{job="ns/shop",instance="shop-p0-0",rations_partition="0"}
+        values: 0x20 1x60 0x20
+      - series: rations_partition_cleaning{job="ns/shop",instance="shop-p0-0",rations_partition="0"}
+        values: 1x100
+      - series: rations_partition_nearly_full{job="ns/shop",instance="shop-p1-0",rations_partition="1"}
+        values: 0x10
+      - series: rations_partition_nearly_full{job="ns/shop",instance="shop-p1-1",rations_partition="1"}
+        values: 0x20 1x80
+      - series: rations_partition_cleaning{job="ns/shop",instance="shop-p1-1",rations_partition="1"}
+        values: 0x100
+      # Short of a minute.
+      - series: rations_partition_nearly_full{job="ns/shop",instance="shop-p2-0",rations_partition="2"}
+        values: 0x20 1x2 0x80
+      # Another cluster: its cleaning is not that of partition 1 above.
+      - series: rations_partition_nearly_full{job="ns/other",instance="other-p1-0",rations_partition="1"}
+        values: 0x100
+      - series: rations_partition_cleaning{job="ns/other",instance="other-p1-0",rations_partition="1"}
+        values: 1x100
+    alert_rule_test:
+      - alertname: RationsPartitionNearlyFull
+        eval_time: 6m
+        exp_alerts: []
+      - alertname: RationsPartitionNearlyFull
+        eval_time: 8m
+        exp_alerts:
+          - exp_labels: {severity: warning, job: ns/shop, rations_partition: "0"}
+            exp_annotations:
+              summary: Partition 0 of ns/shop is nearly full
+              description: >-
+                Partition 0 of ns/shop will soon refuse new data.
+                Its memory is being freed at the moment: wait for that before you change anything.
+                See "When a partition is full" in docs/OPERATIONS.md.
+          - exp_labels: {severity: warning, job: ns/shop, rations_partition: "1"}
+            exp_annotations:
+              summary: Partition 1 of ns/shop is nearly full
+              description: >-
+                Partition 1 of ns/shop will soon refuse new data.
+                Raise the Helm value `partitions`, unless a split is under way already.
+                See "When a partition is full" in docs/OPERATIONS.md.
+      # Partition 0 has room again.
+      - alertname: RationsPartitionNearlyFull
+        eval_time: 24m
+        exp_alerts:
+          - exp_labels: {severity: warning, job: ns/shop, rations_partition: "1"}
+            exp_annotations:
+              summary: Partition 1 of ns/shop is nearly full
+              description: >-
+                Partition 1 of ns/shop will soon refuse new data.
+                Raise the Helm value `partitions`, unless a split is under way already.
+                See "When a partition is full" in docs/OPERATIONS.md.
+
+  - name: writes are refused
+    interval: 15s
+    input_series:
+      - series: rations_write_refusals_total{job="ns/shop",instance="shop-p0-0",rations_partition="0"}
+        values: 0x20 7x80
+      - series: rations_write_refusals_total{job="ns/shop",instance="shop-p0-1",rations_partition="0"}
+        values: 0x100
+      # Refusals of long ago.
+      - series: rations_write_refusals_total{job="ns/shop",instance="shop-p1-0",rations_partition="1"}
+        values: 9x100
+    alert_rule_test:
+      - alertname: RationsWritesRefused
+        eval_time: 5m
+        exp_alerts: []
+      - alertname: RationsWritesRefused
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels: {severity: critical, job: ns/shop, rations_partition: "0"}
+            exp_annotations:
+              summary: Partition 0 of ns/shop refuses new data
+              description: >-
+                Partition 0 of ns/shop is full and refused calls that add data within the last 5 minutes.
+                Reads and deletes still work. See "When a partition is full" in docs/OPERATIONS.md.
+      - alertname: RationsWritesRefused
+        eval_time: 12m
+        exp_alerts: []
+
+  - name: a snapshot fails
+    interval: 15s
+    input_series:
+      # Once, after 5 minutes.
+      - series: rations_snapshot_failures_total{job="ns/shop",instance="shop-p0-0",rations_partition="0"}
+        values: 0x20 1x120
+      - series: rations_snapshot_failures_total{job="ns/shop",instance="shop-p0-1",rations_partition="0"}
+        values: 0x140
+      # Failures of long ago.
+      - series: rations_snapshot_failures_total{job="ns/shop",instance="shop-p1-0",rations_partition="1"}
+        values: 9x140
+    alert_rule_test:
+      - alertname: RationsSnapshotFailing
+        eval_time: 5m
+        exp_alerts: []
+      - alertname: RationsSnapshotFailing
+        eval_time: 19m
+        exp_alerts:
+          - exp_labels: {severity: warning, job: ns/shop, instance: shop-p0-0, rations_partition: "0"}
+            exp_annotations:
+              summary: Pod shop-p0-0 of ns/shop cannot write a snapshot
+              description: >-
+                A local snapshot of pod shop-p0-0 of ns/shop, partition 0, failed within the last 15 minutes.
+                The pod serves on, but a restart goes back to its last good snapshot.
+                See "Local snapshots" in docs/OPERATIONS.md.
+      - alertname: RationsSnapshotFailing
+        eval_time: 21m
+        exp_alerts: []
+
+  - name: a partition sends no metrics
+    interval: 1m
+    input_series:
+      - series: rations_partition_leader{job="ns/shop",instance="shop-p0-0",rations_partition="0"}
+        values: 1x2000
+      # A pod that is gone while the other one of its partition sends.
+      - series: rations_partition_leader{job="ns/shop",instance="shop-p0-1",rations_partition="0"}
+        values: 0x10
+      # Both pods are silent after 10 minutes. One is back after 30, and gone for good after 60.
+      - series: rations_partition_leader{job="ns/shop",instance="shop-p1-0",rations_partition="1"}
+        values: 1x10
+      - series: rations_partition_leader{job="ns/shop",instance="shop-p1-1",rations_partition="1"}
+        values: 0x10 _x19 0x30
+      # Something that never sent metrics of Rations.
+      - series: up{job="ns/never",instance="never-0"}
+        values: 1x2000
+    alert_rule_test:
+      - alertname: RationsNoMetrics
+        eval_time: 14m
+        exp_alerts: []
+      - alertname: RationsNoMetrics
+        eval_time: 16m
+        exp_alerts: &silent
+          - exp_labels: {severity: warning, job: ns/shop, rations_partition: "1"}
+            exp_annotations:
+              summary: No metrics from partition 1 of ns/shop
+              description: >-
+                No pod of partition 1 of ns/shop has sent metrics for 5 minutes: its pods are down, or what
+                they send does not arrive. This ends when a pod of the partition sends again, or one day
+                after the last metric, also if the partition was uninstalled: silence it then.
+                See "Metrics" in docs/OPERATIONS.md.
+      - alertname: RationsNoMetrics
+        eval_time: 31m
+        exp_alerts: []
+      - alertname: RationsNoMetrics
+        eval_time: 24h50m
+        exp_alerts: *silent
+      - alertname: RationsNoMetrics
+        eval_time: 25h2m
+        exp_alerts: []

@@ -1,0 +1,193 @@
+# Default values of the rations chart. Every setting maps to a rations-server
+# flag, set through its RATIONS_* environment variable; see crates/rations-server/src/config.rs.
+
+# The server image (see the Dockerfile at the repository root). An empty tag means the
+# chart's appVersion.
+image:
+  repository: rations-server
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Replaces the release name in the names of all objects (and in the Lease names).
+fullnameOverride: ""
+
+# Number of partitions, P. Each partition is one StatefulSet. Once the ConfigMap <fullname>-slots
+# exists, raising P adds partitions while the cluster serves: each gets half of the keys of the
+# partition that is the fullest then. Never lower P: a partition that is removed takes its keys
+# with it.
+# A new cluster that restores from S3 starts from the slot table in the store. P must be the number
+# of partitions of the old cluster; with another one no pod serves and its log names the right one.
+# Without the ConfigMap and without a table in the store (the first upgrade from a chart without it,
+# volumes only, a store of an older version) P must be the number of partitions that placed the data.
+# With another one the pods refuse the data, but NOT if P divides the old number (4 -> 2, 6 -> 3,
+# any -> 1): the cluster then starts healthy without the keys of the other partitions. Check P, and
+# compare record counts afterwards.
+# If P was ever raised, NO number is right then: the raised one is refused, and the one from before
+# starts healthy WITHOUT THE KEYS THAT MOVED. Never delete <fullname>-slots if the volumes, or a
+# store without a table, are to be used again; without it, load the data from its source.
+partitions: 1
+# Pods per partition, R: one master and R - 1 replicas.
+replicas: 3
+
+# DNS domain of the cluster, for the pods' names.
+clusterDomain: cluster.local
+
+# Port of the gRPC API (clients, replication and routing share it).
+port: 50051
+
+# Write acks.
+defaultAcks: leader # none | leader | all
+minInsyncReplicas: 1
+replicaLagMaxMs: 10000
+ackTimeoutMs: 30000
+
+# Leader election with a Lease per partition, named <fullname>-p<n>-leader.
+leaseDurationMs: 10000
+leaseRenewMs: 2000
+# A partition with no pod allowed to take the lease (master died, no replica in sync) is
+# taken over after this long: by a pod that restarted from a local snapshot (persistence
+# below, T067), or restored from S3, replacing a pod's own data.
+orphanRestoreMs: 60000
+
+# Local snapshots on a volume per pod. A pod that
+# restarts loads its newest snapshot and follows its master from there (or syncs in full when
+# its data is not a prefix of the master's); when every pod of a partition is lost, the first
+# to take the lease leads with its snapshot's data and the partition's generation goes up.
+# What was written after a pod's last snapshot is lost with it. Off by default until the S3
+# sink is removed; the volumes are not deleted with the release.
+persistence:
+  enabled: false
+  size: 10Gi
+  # Empty uses the cluster's default storage class.
+  storageClass: ""
+  # Seconds between snapshots (and the final one on a clean shutdown).
+  snapshotIntervalSecs: 300
+
+# The dictionaries of the analyzers `japanese` and `korean`: a volume with the folders lindera-ipadic and
+# lindera-ko-dic, which every pod mounts read-only. Without one both analyzers are refused. How to fill
+# it: docs/OPERATIONS.md, "Dictionaries for Japanese and Korean".
+dictionaries:
+  # What Kubernetes takes as the source of a volume, such as
+  #   persistentVolumeClaim: {claimName: dictionaries, readOnly: true}
+  # Not a ConfigMap: it holds 1 MiB at most.
+  volume: {}
+
+# DEPRECATED: the S3 sink will be removed. Durability comes from replicas and local
+# snapshots; see docs/OPERATIONS.md. Setting s3.bucket still works and prints a notice.
+# The S3 sink and restore. Without a bucket nothing is uploaded and a partition
+# that loses every pod starts empty.
+s3:
+  bucket: ""
+  prefix: ""
+  region: ""
+  # Endpoint of an S3-compatible store such as MinIO (http://minio:9000); empty for AWS.
+  endpoint: ""
+  # Name of the cluster in the bucket (the second path level); empty means the release name.
+  clusterName: ""
+  # Credentials, either way (or neither, on a node role):
+  #  - existingSecret: a Secret whose keys are AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY
+  #    (any other AWS_* key, such as AWS_SESSION_TOKEN, is passed on too);
+  #  - an IAM role for service accounts: set serviceAccount.annotations below.
+  existingSecret: ""
+  segmentIntervalMs: 1000
+  segmentBytes: 8388608
+  snapshotIntervalSecs: 300
+  snapshotsKept: 3
+
+# Tuning of the server; an empty value keeps the server's default.
+server:
+  shards: ""
+  maxFieldNames: ""
+  logBufferBytes: ""
+  # A partition refuses new data once its data takes more than this percentage of
+  # resources.limits.memory less the log buffer, so that its pods can still restart. 0 turns it off.
+  # See "Sizing" in docs/OPERATIONS.md before raising it.
+  memoryGuardPercent: 25
+  # From this percentage of that threshold on a partition warns that it is nearly full, in its log and
+  # as a metric. 0 turns it off. See "When a partition is full" in docs/OPERATIONS.md.
+  memoryWarnPercent: 70
+  # The most calls of clients at once on one pod; more are refused with RESOURCE_EXHAUSTED. 0 turns the
+  # limit off. See "When a pod has too many calls or cursors" in docs/OPERATIONS.md.
+  maxCalls: ""
+  # Bytes of memory that the open aggregation cursors of one pod may take; one that does not fit is
+  # refused with RESOURCE_EXHAUSTED. 0 turns the limit off.
+  maxCursorBytes: ""
+  # Bytes that the reply to a search or a key listing may take; above that the call fails with
+  # RESOURCE_EXHAUSTED. Empty keeps the server's 64 MiB; 0 turns the limit off.
+  maxReplyBytes: ""
+  expiryTickMs: 100
+  forwardRetryMs: 300
+
+# OpenTelemetry metrics, sent by OTLP over HTTP. See "Metrics" in docs/OPERATIONS.md.
+metrics:
+  # The full URL, such as http://otel-collector:4318/v1/metrics. Empty: nothing is sent. Setting or
+  # changing it restarts the pods once. A token goes into OTEL_EXPORTER_OTLP_HEADERS, with extraEnv.
+  otlpEndpoint: ""
+  # Seconds between two sends.
+  intervalSecs: 15
+
+# The cluster grows by itself: a controller pod adds a partition when one is nearly full, and a split then
+# gives it half of the keys of the fullest one. See "Let the cluster grow by itself" in docs/OPERATIONS.md.
+autoGrow:
+  enabled: false
+  # The most partitions there may be; needed with `enabled`. The nodes need room for the pods of all of
+  # them. Never set it below the number that the cluster has already.
+  # Leave `partitions` as it is when the cluster has grown. RAISING IT to a number that the controller has
+  # reached hands those partitions to Helm and restarts their pods once: with `replicas: 1` and neither
+  # persistence.enabled nor s3.bucket THEIR KEYS ARE THEN GONE.
+  maxPartitions: ""
+  # A partition is nearly full when its data stays above this percentage of the threshold of
+  # server.memoryGuardPercent for so many seconds.
+  thresholdPercent: 70
+  forSeconds: 60
+  # Account of the controller; empty means <fullname>-controller. With serviceAccount.create: false it
+  # must name an account that exists, and not that of the data pods.
+  serviceAccountName: ""
+  # Of the controller, and of the Job that removes the added partitions after an uninstall.
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+
+serviceAccount:
+  create: true
+  # Name of the account; empty means the release name. Used as is when create is false.
+  name: ""
+  # For an IAM role for service accounts on EKS:
+  #   eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/rations
+  annotations: {}
+
+# Rights on Leases and on the slot table's ConfigMap in the release's namespace (the pods need
+# nothing else), and those of the controller of autoGrow.
+rbac:
+  create: true
+
+# The data lives in memory, so memory is the limit that matters: size it to the partition's
+# data plus headroom. The write log buffer is on top of the data: 256 MiB by default, but at most a
+# quarter of the limit.
+resources:
+  requests:
+    cpu: 500m
+    memory: 1Gi
+  limits:
+    memory: 1Gi
+
+# The service that clients connect to; any pod answers any request.
+service:
+  type: ClusterIP
+  annotations: {}
+
+terminationGracePeriodSeconds: 30
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+
+# Extra environment variables for the server container (a list of Kubernetes EnvVar).
+extraEnv: []

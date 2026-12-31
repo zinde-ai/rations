@@ -1,0 +1,12 @@
+{{- /* The cluster as the values describe it: what the pods make their slot table of. It is not in
+       the pod template, so that a new partition or replica restarts no running pod. */}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rations.fullname" . }}-layout
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rations.labels" . | nindent 4 }}
+data:
+  partitions: {{ int64 .Values.partitions | quote }}
+  pods: {{ include "rations.partitionPeers" . | quote }}

@@ -1,0 +1,53 @@
+{
+  "baseBranch": "main",
+  "setupCommand": "cargo fetch --locked && make dictionaries",
+  "testCommand": "make test-changed",
+  "checks": [
+    {
+      "name": "Lint",
+      "command": "make lint",
+      "after": "test"
+    }
+  ],
+  "builders": 3,
+  "mergeMethod": "squash",
+  "memory": true,
+  "docs": true,
+  "testFirst": true,
+  "backlog": "local",
+  "tokenMargin": 50,
+  "sandbox": {
+    "enabled": false,
+    "allowWrite": [
+      "~/.cache/sccache"
+    ]
+  },
+  "runWith": {
+    "default": "claude",
+    "spec": "claude",
+    "tester": "claude",
+    "builder": "claude"
+  },
+  "autoMerge": {
+    "mode": "practice",
+    "sizes": [
+      "small",
+      "medium",
+      "large"
+    ],
+    "maxChangedLines": null,
+    "newDependencies": false,
+    "alwaysAsk": [
+      "deploy/**"
+    ]
+  },
+  "models": {
+    "spec": "opus",
+    "tester": "opus",
+    "builder": "opus"
+  },
+  "ifLimitReached": [
+    "claude",
+    "codex"
+  ]
+}

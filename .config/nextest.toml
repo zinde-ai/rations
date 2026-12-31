@@ -1,0 +1,8 @@
+# How `make test` runs the tests, those of rations-server apart from the others (see `scripts/run-tests.sh`).
+nextest-version = "0.9.100"
+
+[profile.default]
+# More at once needs more memory; four stay below 3 GB. Another number: NEXTEST_TEST_THREADS=8 make test
+test-threads = 16
+# Only failures and slow tests, not a line for each of the many that pass.
+status-level = "slow"

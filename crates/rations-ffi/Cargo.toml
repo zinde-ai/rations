@@ -1,0 +1,32 @@
+[package]
+name = "rations-ffi"
+description = "C API over the rations engine, for the Go library (cgo)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# The built-in analyzers of these names (see `crates/rations/Cargo.toml`).
+chinese = ["rations/chinese"]
+japanese = ["rations/japanese"]
+korean = ["rations/korean"]
+
+[dependencies]
+rations = { path = "../rations" }
+
+# The only crate of the workspace that may use `unsafe`: the C API needs raw
+# pointers. Every `unsafe` block has a `// SAFETY:` comment. The other lints are the workspace's.
+[lints.rust]
+unsafe_code = "allow"
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+missing_safety_doc = "warn"

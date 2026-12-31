@@ -1,0 +1,20 @@
+{{- /* One partition, from which the controller makes those it adds. Its pods read the layout of the
+       controller, <name>-layout-added.
+       Helm and `kubectl apply` write objects of a kind in the order of the files, and this one has to come
+       after layout.yaml: an upgrade that hands partitions to Helm then tells the controller so before it
+       sees a new template. Otherwise it may change them just before Helm does, and their pods restart twice. */}}
+{{- if (default dict .Values.autoGrow).enabled }}
+{{- $name := include "rations.fullname" . }}
+{{- $p := include "rations.partitionPlaceholder" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-partition-template
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rations.controllerLabels" (list . "controller") | nindent 4 }}
+data:
+  pods: {{ include "rations.partitionPods" (list . $p) | quote }}
+  service: {{ include "rations.partitionService" (list . $p) | fromYaml | toJson | quote }}
+  statefulset: {{ include "rations.templateStatefulSet" (list . $p (printf "%s-layout-added" $name)) | quote }}
+{{- end }}

@@ -1,0 +1,63 @@
+# MinIO, the S3 stand-in of the playground cluster. One Deployment named
+# `minio`: the playground stops and starts it by scaling it to 0 and 1, so its data is
+# an emptyDir that does not survive a stop. Nothing here is for production.
+# `__MINIO_IMAGE__` is replaced by up.sh.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: s3-creds
+stringData:
+  AWS_ACCESS_KEY_ID: rations-playground
+  AWS_SECRET_ACCESS_KEY: rations-playground-secret
+  AWS_REGION: us-east-1
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: minio
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: minio
+  template:
+    metadata:
+      labels:
+        app: minio
+    spec:
+      containers:
+        - name: minio
+          image: __MINIO_IMAGE__
+          env:
+            - name: MINIO_ROOT_USER
+              value: rations-playground
+            - name: MINIO_ROOT_PASSWORD
+              value: rations-playground-secret
+            - name: MINIO_DEFAULT_BUCKETS
+              value: rations-playground
+          ports:
+            - containerPort: 9000
+          readinessProbe:
+            httpGet:
+              path: /minio/health/ready
+              port: 9000
+            periodSeconds: 2
+          volumeMounts:
+            - name: data
+              mountPath: /bitnami/minio/data
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio
+spec:
+  selector:
+    app: minio
+  ports:
+    - port: 9000
+      targetPort: 9000

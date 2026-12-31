@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc fe371f9ee7787a5c187da230dea2140e7bde24018474b743c3e43b0b700f58e4 # shrinks to records = [], n = 1, shape = Shape { filter: (0, 0, 0), sort: [], group: Some(([1], [], [(0, false)])), offset: 0, limit: None, projection: 0 }

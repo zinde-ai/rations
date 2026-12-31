@@ -1,0 +1,1632 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rations in motion</title>
+<style>
+/* Self-contained: no build step, no network. Facts come from docs/SPEC.md (sections 6 to 8) and
+   docs/OPERATIONS.md. Every picture is a pure function of time: draw(chapter, seconds). The GIFs next
+   to this file are filmed from it with render-gifs.mjs, so change the picture here and film again. */
+:root { color-scheme: light dark;
+  --bg: #f3f4f9; --card: #fff; --text: #1a2033; --muted: #5a6479; --line: #cfd5e2; --accent: #4f46e5; --on: #fff;
+  --c0: #4f46e5; --c1: #c2410c; --c2: #0b7a88; --c3: #b0257d; --ok: #197c49; --bad: #b42318; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme=light]) {
+  --bg: #0e1118; --card: #181d28; --text: #e6e9f0; --muted: #a3adbe; --line: #3a4459; --accent: #8b87ff; --on: #10131c;
+  --c0: #9793ff; --c1: #ff9a5c; --c2: #4cc4d4; --c3: #f07cc0; --ok: #5fd493; --bad: #ff7b72; } }
+:root[data-theme=light] { color-scheme: light; }
+:root[data-theme=dark] { color-scheme: dark;
+  --bg: #0e1118; --card: #181d28; --text: #e6e9f0; --muted: #a3adbe; --line: #3a4459; --accent: #8b87ff; --on: #10131c;
+  --c0: #9793ff; --c1: #ff9a5c; --c2: #4cc4d4; --c3: #f07cc0; --ok: #5fd493; --bad: #ff7b72; }
+* { box-sizing: border-box; min-width: 0; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+.wrap { max-width: 1240px; margin: 0 auto; padding: 20px max(16px, 3vw) 40px; }
+h1 { font-size: clamp(26px, 3.4vw, 36px); line-height: 1.1; margin: 0 0 14px; }
+a { color: var(--accent); }
+button { font: inherit; color: inherit; cursor: pointer; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.tabs button { min-height: 44px; padding: 0 16px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); font-weight: 600; }
+.tabs button[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--on); }
+.view { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+canvas { display: block; width: 100%; aspect-ratio: 6 / 5; background: var(--card); border: 1px solid var(--line); border-radius: 14px; }
+.controls { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.controls button { min-height: 44px; min-width: 44px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); }
+#play { min-width: 84px; font-weight: 600; }
+#seek { flex: 1; height: 44px; accent-color: var(--accent); }
+#cap { display: none; min-height: 9.5em; margin: 10px 0 0; }
+#cap b { display: block; }
+ol { list-style: none; margin: 0; padding: 0; }
+ol button { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 10px 14px; border-radius: 10px; color: var(--muted); font-size: 15px; line-height: 1.45; }
+ol b { display: block; color: var(--text); font-size: 16px; }
+ol button[aria-current=step] { background: var(--card); color: var(--text); box-shadow: 0 0 0 1px var(--line); }
+ol button[aria-current=step] b { color: var(--accent); }
+.foot { color: var(--muted); font-size: 14px; margin: 22px 0 0; max-width: 80ch; }
+@media (max-width: 860px) { .view { grid-template-columns: minmax(0, 1fr); } #cap { display: block; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Rations in motion</h1>
+  <div class="tabs" id="tabs"></div>
+  <div class="view">
+    <div>
+      <canvas id="stage" role="img"></canvas>
+      <div class="controls">
+        <button id="prev" aria-label="Previous step">&#9664;&#xFE0E;</button>
+        <button id="play">Play</button>
+        <button id="next" aria-label="Next step">&#9654;&#xFE0E;</button>
+        <input id="seek" type="range" min="0" max="1000" value="0" aria-label="Position in this part">
+      </div>
+      <p id="cap"></p>
+    </div>
+    <ol id="steps"></ol>
+  </div>
+  <p class="foot">Space plays and pauses, the arrow keys change the step. The pictures use a handful of records, and real
+    shards hold up to millions. For structures, algorithms and file formats in depth, open the
+    <a href="index.html">internals page</a>.</p>
+</div>
+<script>
+{
+'use strict';
+const W = 720, H = 600, CAPTION = 130;
+const canvas = document.getElementById('stage');
+let g = canvas.getContext('2d');
+let C = {};
+const SANS = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+const MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+
+function readColours() {
+  const style = getComputedStyle(document.documentElement);
+  for (const n of ['bg', 'card', 'text', 'muted', 'line', 'accent', 'on', 'c0', 'c1', 'c2', 'c3', 'ok', 'bad']) {
+    C[n] = style.getPropertyValue('--' + n).trim();
+  }
+  C.part = [C.c0, C.c1, C.c2, C.c3];
+}
+
+// ---- drawing helpers ----
+const clamp = x => Math.max(0, Math.min(1, x));
+const ease = x => x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+const mix = (a, b, p) => a + (b - a) * p;
+const pulse = p => Math.sin(Math.PI * clamp(p));
+function fade(alpha, body) {
+  if (alpha <= .004) return;
+  g.save(); g.globalAlpha *= alpha; body(); g.restore();
+}
+function box(x, y, w, h, o = {}) {
+  g.beginPath(); g.roundRect(x, y, w, h, o.r ?? 10);
+  if (o.fill) fade(o.soft ?? 1, () => { g.fillStyle = o.fill; g.fill(); });
+  if (o.line) { g.strokeStyle = o.line; g.lineWidth = o.lw ?? 1.5; g.setLineDash(o.dash ?? []); g.stroke(); g.setLineDash([]); }
+}
+function text(s, x, y, o = {}) {
+  g.font = `${o.w ?? 400} ${o.size ?? 19}px ${o.mono ? MONO : SANS}`;
+  g.fillStyle = o.c ?? C.text; g.textAlign = o.a ?? 'left'; g.textBaseline = 'middle';
+  g.fillText(s, x, y);
+}
+function pill(s, x, y, o = {}) {             // centred on x, y
+  const size = o.size ?? 18;
+  g.font = `600 ${size}px ${o.mono ? MONO : SANS}`;
+  const w = g.measureText(s).width + size * 1.2;
+  box(x - w / 2, y - size * .85, w, size * 1.7, { r: size * .85, fill: o.fill ?? C.accent });
+  text(s, x, y + 1, { size, w: 600, a: 'center', c: o.c ?? C.on, mono: o.mono });
+}
+function line(x0, y0, x1, y1, o = {}) {
+  g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y1);
+  g.strokeStyle = o.c ?? C.line; g.lineWidth = o.lw ?? 2; g.setLineDash(o.dash ?? []); g.stroke(); g.setLineDash([]);
+}
+// A message on its way: a trail, a dot, and an optional label. Drawn only while 0 < p < 1.
+function send(from, to, p, o = {}) {
+  if (p <= 0 || p >= 1) return;
+  const x = mix(from[0], to[0], p), y = mix(from[1], to[1], p), c = o.c ?? C.accent;
+  fade(.45, () => line(from[0], from[1], x, y, { c, lw: 3 }));
+  if (o.label) pill(o.label, x, y, { fill: c, size: 17, mono: o.mono });
+  else { g.beginPath(); g.arc(x, y, o.r ?? 8, 0, 7); g.fillStyle = c; g.fill(); }
+}
+// The same along several points, at an even speed.
+function route(points, p, o) {
+  if (p <= 0 || p >= 1) return;
+  const lengths = points.slice(1).map((b, i) => Math.hypot(b[0] - points[i][0], b[1] - points[i][1]));
+  let left = p * lengths.reduce((a, b) => a + b), i = 0;
+  while (left > lengths[i]) { fade(.45, () => line(...points[i], ...points[i + 1], { c: o.c, lw: 3 })); left -= lengths[i++]; }
+  send(points[i], points[i + 1], left / lengths[i], o);
+}
+function bit(x, y, on, c, label, size = 30) {
+  box(x, y, size, size, { r: 6, fill: C.line, soft: .4 });
+  fade(on, () => box(x, y, size, size, { r: 6, fill: c }));
+  if (label !== undefined) fade(on, () => text(label, x + size / 2, y + size / 2 + 1, { size: size * .55, w: 700, a: 'center', c: C.on }));
+}
+function cross(x, y, s, c) { line(x - s, y - s, x + s, y + s, { c, lw: 6 }); line(x + s, y - s, x - s, y + s, { c, lw: 6 }); }
+
+// ---- the real slot function of the server: crc32(key) mod 5040 ----
+function crc32(s) {
+  let c = ~0;
+  for (const b of new TextEncoder().encode(s)) { c ^= b; for (let i = 0; i < 8; i++) c = c & 1 ? c >>> 1 ^ 0xEDB88320 : c >>> 1; }
+  return ~c >>> 0;
+}
+const slotOf = key => crc32(key) % 5040;
+
+// ==== 1. Storing =================================================================================
+const RECORDS = [
+  { key: 'item:1', title: 'red shoes', brand: 'nike', price: '30' },
+  { key: 'item:2', title: 'blue shoes', brand: 'nike', price: '20' },
+  { key: 'item:3', title: 'red hat', brand: 'puma', price: '55' },
+];
+function shardBox(i, x, y, w, h, hot) {
+  const line = hot ? C.accent : C.line;
+  box(x, y, w, h, { fill: C.bg, line, lw: hot ? 3 : 1.5, r: 14 });
+  text('shard ' + i, x + w / 2, y + 26, { a: 'center', w: 600, c: hot ? C.accent : C.muted });
+}
+function minis(x, y, w, n, seed) {           // a few records at rest inside a shard
+  for (let j = 0; j < n; j++) box(x + 16, y + 48 + j * 24, w - 32 - (j * 17 + seed * 13) % 34, 14, { r: 5, fill: C.muted, soft: .3 });
+}
+function drawStoring(k) {
+  const zoomIn = k(2, 0, 1.2), zoomOut = k(5, 0, 1.2), zoom = zoomIn * (1 - zoomOut);
+  const home = zoomOut > 0 ? 110 : 400, arrived = k(1, 3.6, 5);
+  // the four shards
+  const shards = k(1, 0, .8);
+  for (let i = 0; i < 4; i++) {
+    if (i === 2) continue;
+    fade(shards * (1 - zoom), () => { shardBox(i, 20 + 175 * i, home, 155, 170); minis(20 + 175 * i, home, 155, 4, i); });
+  }
+  const fx = mix(370, 20, zoom), fy = mix(home, 14, zoom), fw = mix(155, 680, zoom), fh = mix(170, 572, zoom);
+  fade(shards, () => {
+    box(fx, fy, fw, fh, { fill: C.bg, line: k(1, 2.6, 3.2) > .5 && !zoomOut ? C.accent : C.line, lw: zoomOut ? 1.5 : 3, r: 14 });
+    fade(1 - zoom, () => { text('shard 2', fx + fw / 2, fy + 26, { a: 'center', w: 600, c: arrived > 0 && !zoomOut ? C.accent : C.muted }); minis(fx, fy, fw, zoomOut ? 4 : 3, 2); });
+  });
+
+  // step 0 and 1: the record, and its key picking a shard
+  const gone = k(1, 3.6, 5);
+  fade(k(0, 0, .6) * (1 - k(2, 0, .5)), () => {
+    const s = mix(1, .3, gone), x = mix(190, 397, gone), y = mix(84, 500, gone);
+    fade(1 - k(1, 0, .6), () => text('hash_set("item:1", …)', 360, 44, { a: 'center', mono: true, size: 22, w: 600, c: C.accent }));
+    g.save(); g.translate(x, y); g.scale(s, s);
+    box(0, 0, 340, 190, { fill: C.card, line: C.c0, lw: 2.5, r: 14 });
+    box(0, 0, 340, 46, { fill: C.c0, r: 14 });
+    text('item:1', 20, 24, { c: C.on, w: 700, size: 22, mono: true });
+    ['title', 'brand', 'price'].forEach((f, i) => fade(k(0, 1 + i * .7, 1.6 + i * .7), () => {
+      text(f, 20, 76 + i * 40, { c: C.muted, size: 21 }); text(RECORDS[0][f], 130, 76 + i * 40, { size: 21, w: 600 });
+    }));
+    g.restore();
+  });
+  fade(k(1, .6, 1.2) * (1 - k(1, 4.6, 5.2)), () => {
+    box(250, 312, 220, 48, { fill: C.card, line: C.accent, lw: 2 });
+    text('hash(key) mod 4 = 2', 360, 337, { a: 'center', size: 16, mono: true, w: 600 });
+  });
+  send([360, 274], [360, 336], k(1, 1.1, 2.4), { label: 'item:1', mono: true, c: C.c0 });
+  send([360, 360], [447, 420], k(1, 2.5, 3.4), {});
+
+  // steps 2 to 4: inside the shard
+  const inside = zoomIn * (1 - k(5, 0, .5));
+  fade(inside, () => {
+    const born = [k(2, 1, 2), k(3, .3, 1.3), k(3, 3.6, 4.6)];
+    const indexed = [k(2, 3.4, 4), k(3, 2.2, 2.8), k(3, 5.5, 6.1)];
+    const flying = [k(2, 2.2, 3.5), k(3, 1.3, 2.3), k(3, 4.6, 5.6)];
+    const plus = k(4, 2.4, 3), minus = k(4, 4, 4.8);
+    text('Records', 40, 44, { w: 700, size: 21 });
+    text('Dictionaries', 292, 44, { w: 700, size: 21 });
+    text('held by', 678, 44, { a: 'right', c: C.muted, size: 17 });
+    RECORDS.forEach((r, i) => fade(born[i], () => {
+      const x = mix(-140, 38, born[i]), y = 70 + i * 92;
+      box(x, y, 218, 76, { fill: C.card, line: C.part[i], lw: 2.5 });
+      box(x + 10, y + 12, 28, 28, { r: 6, fill: C.part[i] });
+      text(i, x + 24, y + 27, { a: 'center', w: 700, size: 17, c: C.on });
+      text(r.key, x + 48, y + 27, { w: 700, mono: true, size: 19 });
+      const changed = i === 0 && plus > .5;
+      text(`${r.title}, ${r.brand}, ${changed ? '25' : r.price}`, x + 12, y + 58, { size: 17, c: changed ? C.c0 : C.muted, w: changed ? 700 : 400 });
+    }));
+    const dict = {
+      title: [['blue', { 1: indexed[1] }], ['hat', { 2: indexed[2] }], ['red', { 0: indexed[0], 2: indexed[2] }], ['shoes', { 0: indexed[0], 1: indexed[1] }]],
+      brand: [['nike', { 0: indexed[0], 1: indexed[1] }], ['puma', { 2: indexed[2] }]],
+      price: [['20', { 1: indexed[1] }], ['25', { 0: plus }], ['30', { 0: indexed[0] * (1 - minus) }], ['55', { 2: indexed[2] }]],
+    };
+    let y = 66;
+    for (const [field, rows] of Object.entries(dict)) {
+      text(field, 292, y + 15, { c: C.muted, size: 18 });
+      line(350, y + 16, 680, y + 16, { lw: 1 });
+      y += 34;
+      for (const [value, ids] of rows) {
+        const there = Math.max(...Object.values(ids));
+        const freed = value === '30' && minus > 0 && minus < 1;
+        fade(there, () => {
+          text(value, 308, y + 16, { w: 600, size: 20, c: freed ? C.bad : C.text });
+          for (let i = 0; i < 3; i++) bit(430 + i * 40, y, ids[i] ?? 0, C.part[i], i);
+          text(Object.values(ids).filter(v => v > .5).length, 676, y + 16, { a: 'right', w: 600, c: C.muted });
+        });
+        for (const i in ids) if (value !== '25') send([256, 108 + i * 92], [430 + i * 40 + 15, y + 15], flying[i], { c: C.part[i], r: 6 });
+        else send([256, 108], [445, y + 15], k(4, 1.4, 2.6), { c: C.c0, label: '25' });
+        y += 37 * there;
+      }
+      y += 10;
+    }
+    fade(k(4, .2, .8) * (1 - k(4, 7.2, 7.9)), () => {
+      text('item:1 price', 147, 392, { a: 'center', size: 19, c: C.muted });
+      text('30 → 25', 147, 426, { a: 'center', size: 28, w: 700, c: C.c0 });
+    });
+    fade(k(4, 4.6, 5.2) * (1 - k(4, 7.2, 7.9)), () => pill('"30" is freed at once', 147, 474, { fill: C.bad, size: 17 }));
+  });
+
+  // step 5: snapshots
+  fade(k(5, .8, 1.4), () => {
+    box(20, 400, 680, 170, { fill: C.bg, line: C.line, r: 14 });
+    text('disk', 40, 426, { c: C.muted, w: 600 });
+    text('snapshot file', 360, 426, { a: 'center', w: 700 });
+    for (let i = 0; i < 4; i++) {
+      const x = 20 + 175 * i, a = 1.6 + i * 1.1, p = k(5, a, a + 1), done = k(5, a + .9, a + 1.1);
+      fade(pulse(p), () => box(x, 110, 155, 170, { line: C.accent, lw: 4, r: 14 }));
+      send([x + 77, 280], [x + 77, 470], p, { r: 10 });
+      box(x + 20, 454, 115, 90, { line: C.line, dash: [6, 5] });
+      fade(done, () => { box(x + 20, 454, 115, 90, { fill: C.accent }); text('shard ' + i, x + 77, 500, { a: 'center', c: C.on, w: 600 }); });
+    }
+    text('memory', 40, 78, { c: C.muted, w: 600 });
+  });
+}
+
+// ==== 2. Searching ===============================================================================
+const SHOES = [0, 1, 3, 5, 6];
+const PRICES = [['12', [3]], ['20', [1, 4]], ['30', [0]], ['35', [6]], ['55', [2, 5]], ['80', [7]]];
+const IN_RANGE = PRICES.slice(0, 4).flatMap(p => p[1]);
+const MATCH = SHOES.filter(i => IN_RANGE.includes(i));
+const FOUND = [[14, 27], [15, 18, 36], [12, 20, 30], [38]];       // what each shard hands to the merge
+const PAGE = FOUND.flatMap((l, s) => l.map(price => ({ price, s }))).sort((a, b) => a.price - b.price).slice(0, 3);
+function drawSearching(k) {
+  // step 0: the query and its three parts
+  const up = k(1, 0, .8), parts = 1 - k(2, 0, .5);
+  fade(k(0, 0, .6) * parts, () => {
+    const y = mix(120, 60, up);
+    box(90, y - 34, 540, 68, { fill: C.bg, line: C.accent, lw: 2.5, r: 14 });
+    text('@title:shoes @price:[10 40]', 360, y + 1, { a: 'center', mono: true, size: 25, w: 600 });
+    fade(1 - up, () => {
+      [['title has', 'shoes', C.c0], ['price between', '10 and 40', C.c1], ['sorted by price', 'first 3', C.c2]].forEach(([a, b, c], i) => {
+        const p = k(0, 1.2 + i * .9, 2 + i * .9), x = 20 + 235 * i;
+        fade(p, () => {
+          line(360, 154, x + 105, 270, { c, lw: 2.5 });
+          box(x, 270, 210, 110, { fill: C.card, line: c, lw: 2.5, r: 14 });
+          text(a, x + 105, 304, { a: 'center', c: C.muted }); text(b, x + 105, 342, { a: 'center', w: 700, size: 25, c });
+        });
+      });
+    });
+  });
+  fade(k(0, 3.9, 4.5) * (1 - up), () => pill('AND', 242, 326, { fill: C.text, c: C.card }));
+
+  // step 1: all shards at once, then into shard 2; step 5: back out for the merge
+  const zoom = k(2, 0, 1.2) * (1 - k(5, 0, 1.2)), back = k(5, 0, .01);
+  const home = back ? 40 : 280, tall = back ? 200 : 220;
+  for (const i of [0, 1, 3, 2]) {
+    const hot = i === 2, z = hot ? zoom : 0, x = mix(20 + 175 * i, 20, z), y = mix(home, 14, z), w = mix(155, 680, z), h = mix(tall, 572, z);
+    fade(k(1, .2, .9) * (hot ? 1 : 1 - zoom), () => {
+      const busy = back ? 0 : k(1, 2, 2.4) * (hot ? 1 - k(2, 0, .1) : 1);
+      box(x, y, w, h, { fill: C.bg, line: busy || z ? C.accent : C.line, lw: busy || z ? 3 : 1.5, r: 14 });
+      fade(1 - z, () => {
+        text('shard ' + i, x + w / 2, y + 26, { a: 'center', w: 600, c: busy ? C.accent : C.muted });
+        if (!back) minis(x, y, w, 6, i);
+      });
+    });
+    if (!back) send([360, 96], [97 + 175 * i, 278], k(1, .9, 2.1), {});
+    if (!back) fade(k(1, 2.1, 2.5) * (1 - k(2, 0, .3)), () => {
+      const scan = (k(1, 2.2, 3.4) + k(1, 3.6, 4.8)) % 1;
+      line(30 + 175 * i, 325 + 155 * scan, 165 + 175 * i, 325 + 155 * scan, { c: C.accent, lw: 4 });
+    });
+  }
+
+  // steps 2 to 4: bitmaps inside shard 2
+  fade(k(2, .7, 1.3) * (1 - k(5, 0, .5)), () => {
+    const X = 206, S = 42, cell = i => X + i * S;
+    const row = (label, y, ids, c, shown, o = {}) => {
+      text(label, 190, y + 18, { a: 'right', w: 600, size: 19, c: o.c ?? C.text });
+      for (let i = 0; i < 8; i++) bit(cell(i), y, ids.includes(i) ? shown : 0, c, o.ids ? i : undefined, 34);
+    };
+    text('record', 190, 40, { a: 'right', c: C.muted, size: 17 });
+    for (let i = 0; i < 8; i++) text(i, cell(i) + 17, 40, { a: 'center', c: C.muted, size: 17, w: 600 });
+    row('title: shoes', 58, SHOES, C.c0, k(2, 1.4, 2));
+    text('price', 40, 124, { c: C.muted, size: 18 }); line(90, 125, 540, 125, { lw: 1 });
+    const range = k(2, 3, 3.8), walkEnd = k(4, 4.6, 5.2);
+    PRICES.forEach(([v, ids], r) => {
+      const y = 142 + r * 41, inside = r < 4;
+      fade(inside ? mix(1, r === 3 ? .35 : 1, walkEnd) : mix(1, .35, range), () => row(v, y, ids, C.c1, 1));
+    });
+    fade(range * (1 - k(4, 0, .5)), () => { box(98, 136, 452, 164, { line: C.c1, lw: 3, dash: [8, 5] }); text('10 to 40', 562, 218, { w: 700, c: C.c1, size: 18 }); });
+    // OR of the values in range, then AND with the word
+    IN_RANGE.forEach((id, n) => {
+      const r = PRICES.findIndex(p => p[1].includes(id));
+      send([cell(id) + 17, 142 + r * 41 + 17], [cell(id) + 17, 435], k(2, 4.4 + n * .2, 5.4 + n * .2), { c: C.c1 });
+    });
+    fade(k(2, 4, 4.5), () => {
+      row('in range', 418, IN_RANGE, C.c1, k(2, 6, 6.5));
+      text('union', 562, 436, { c: C.muted, size: 18 });
+    });
+    fade(k(3, 0, .6), () => {
+      for (let i = 0; i < 8; i++) {
+        const p = k(3, .8 + i * .25, 1.7 + i * .25);
+        if (SHOES.includes(i)) send([cell(i) + 17, 75], [cell(i) + 17, 517], p, { c: C.c0, r: 7 });
+      }
+      line(X, 470, X + 8 * S - 8, 470, { c: C.text, lw: 2 });
+      row('match', 488, MATCH, C.ok, k(3, 3.4, 4), { ids: true });
+      text('in both', 562, 506, { c: C.muted, size: 18 });
+    });
+    // step 4: walk the price dictionary from the lowest value and stop at three
+    fade(k(4, .2, .8), () => {
+      const at = Math.min(2, k(4, 1.8, 2.3) + k(4, 3.1, 3.6));
+      box(98, 137 + at * 41, 452, 44, { line: C.c2, lw: 4 });
+      text('First 3', 634, 124, { a: 'center', w: 700, c: C.c2 });
+      [[3, '12'], [1, '20'], [0, '30']].forEach(([id, price], n) => {
+        const a = [1, 2.4, 3.7][n];
+        send([cell(id) + 17, 159 + n * 41], [634, 163 + n * 50], k(4, a, a + .8), { c: C.c2 });
+        fade(k(4, a + .7, a + 1), () => { box(578, 142 + n * 50, 112, 42, { fill: C.c2 }); text(`#${id}: ${price}`, 634, 164 + n * 50, { a: 'center', c: C.on, w: 700 }); });
+      });
+      fade(walkEnd, () => pill('stop', 634, 318, { fill: C.c2 }));
+    });
+  });
+
+  // step 5: k-way merge
+  fade(k(5, .9, 1.5), () => {
+    box(150, 400, 420, 150, { fill: C.card, line: C.ok, lw: 3, r: 14 });
+    text('Answer: the 3 lowest prices', 360, 430, { a: 'center', w: 700, c: C.ok });
+    FOUND.forEach((list, s) => list.forEach((price, n) => {
+      const x = 97 + 175 * s, y = 102 + n * 46, rank = PAGE.findIndex(e => e.price === price);
+      const a = 2 + rank * 1.1, p = rank < 0 ? 0 : k(5, a, a + 1), px = mix(x, 230 + rank * 130, p), py = mix(y, 494, p);
+      fade(rank < 0 ? mix(1, .35, k(5, 5.2, 5.8)) : 1, () => {
+        box(px - 50, py - 19, 100, 38, { fill: C.part[s] }); text(price, px, py + 1, { a: 'center', w: 700, c: C.on });
+      });
+    }));
+  });
+}
+
+// ==== 3. The cluster =============================================================================
+const COL = [20, 252, 484], POD_Y = [230, 350, 470], PW = 216;
+const podAt = (p, r) => [COL[p] + PW / 2, POD_Y[r] + 48];
+const KEYS = ['item:1', 'item:2', 'item:3', 'item:4', 'item:5', 'item:6', 'item:7', 'item:8'];
+const SHOWN = [0, 1, 2].map(p => KEYS.find(key => slotOf(key) % 3 === p));
+function app(y = 40) { box(290, y - 26, 140, 52, { fill: C.text }); text('your app', 360, y + 1, { a: 'center', w: 700, c: C.card, size: 20 }); }
+function slots(y, owner, o = {}) {
+  const n = 48, w = 680 / n;
+  for (let i = 0; i < n; i++) { const [a, b, p] = owner(i); box(20 + i * w + 1, y, w - 2, 24, { r: 3, fill: C.part[a] }); if (p > 0) fade(p, () => box(20 + i * w + 1, y, w - 2, 24, { r: 3, fill: C.part[b] })); }
+  if (o.label) text(o.label, 20, y - 16, { c: C.muted, size: 17 });
+}
+function pod(p, r, o) {
+  const x = COL[p] + 14, y = POD_Y[r], c = C.part[p];
+  box(x, y, PW - 28, 96, { fill: C.card });
+  box(x, y, PW - 28, 96, { fill: c, soft: o.master ? .22 : .04, line: o.dead ? C.bad : c, lw: o.master ? 3.5 : 1.5, dash: o.dead ? [6, 5] : [] });
+  fade(o.dead ? .35 : 1, () => {
+    text(o.master ? 'master' : 'replica', x + 14, y + 24, { w: o.master ? 700 : 400, size: 19, c: o.master ? c : C.muted });
+    for (let i = 0; i < 4; i++) {
+      box(x + 14 + i * 41, y + 46, 35, 36, { r: 5, line: c, lw: 1.5 });
+      const h = 24 * (o.full ?? 1);
+      if (h > 1) box(x + 17 + i * 41, y + 79 - h, 29, h, { r: 3, fill: c, soft: .55 });
+    }
+  });
+}
+function drawCluster(k) {
+  const crash = k(4, .8, 1.1), lead = k(4, 5, 5.5), reborn = k(4, 6.6, 7.2), synced = k(4, 7.4, 8.8);
+  fade(k(1, 0, .6), () => slots(130, i => [i % 3, 0, 0], { label: k(2, 0, .1) < 1 ? 'slot table: 5040 slots, each owned by one partition' : 'slot table' }));
+  for (let p = 0; p < 3; p++) {
+    const a = k(0, p * .5, .7 + p * .5);
+    fade(a, () => {
+      box(COL[p], 184, PW, 394, { fill: C.bg, line: C.part[p], lw: 2, r: 14 });
+      text('partition ' + p, COL[p] + PW / 2, 207, { a: 'center', w: 700, c: C.part[p] });
+    });
+    for (let r = 0; r < 3; r++) fade(r ? k(0, 2.4 + r * .4, 3 + r * .4) : a, () => {
+      const first = p === 1 && r === 0;
+      pod(p, r, {
+        master: p === 1 ? (lead > .5 ? r === 1 : r === 0) : r === 0,
+        dead: first && crash > .5 && reborn < .5,
+        full: first && crash > .5 ? synced : 1,
+      });
+    });
+  }
+  fade(k(0, 5, 5.6) * (1 - k(1, 0, .4)), () => {
+    pill('split: each holds a third of the keys', 360, 90, { fill: C.text, c: C.card });
+    pill('copied: every pod holds all of its partition', 360, 142, { fill: C.text, c: C.card });
+  });
+  fade(k(2, 0, .5), () => app());
+
+  // step 1: keys to slots to partitions
+  SHOWN.forEach((key, p) => {
+    const a = .8 + p * 2.1, slot = slotOf(key), sx = 20 + (Math.round((slot % 5040) / 5040 * 15) * 3 + p + .5) * 680 / 48;
+    fade(k(1, a, a + .3) * (1 - k(1, a + 1.9, a + 2.1)), () => {
+      text(`crc32("${key}") mod 5040 = slot ${slot}`, 360, 48, { a: 'center', mono: true, size: 20, w: 600 });
+      box(sx - 10, 124, 20, 36, { line: C.text, lw: 3, r: 5 });
+    });
+    send([360, 66], [sx, 142], k(1, a + .3, a + 1), { c: C.part[p] });
+    send([sx, 154], [COL[p] + PW / 2, 278], k(1, a + 1, a + 2), { c: C.part[p], label: key, mono: true });
+  });
+
+  // step 2: a write through any pod
+  const any = podAt(0, 1), owner = podAt(1, 0), c1 = C.part[1];
+  send([335, 66], any, k(2, .6, 1.8), { c: c1, label: 'write' });
+  fade(pulse(k(2, 1.7, 2.6)), () => box(COL[0] + 10, POD_Y[1] - 4, PW - 20, 104, { line: C.text, lw: 3 }));
+  send(any, owner, k(2, 2.2, 3.3), { c: c1, label: 'write' });
+  fade(pulse(k(2, 3.2, 4.2)), () => box(COL[1] + 10, POD_Y[0] - 4, PW - 20, 104, { line: c1, lw: 5 }));
+  send(owner, any, k(2, 4, 5), { c: C.ok, label: 'ok' });
+  send(any, [335, 66], k(2, 5, 6.1), { c: C.ok, label: 'ok' });
+  for (const r of [1, 2]) {
+    send([owner[0] + 70, owner[1] + 30], [owner[0] + 70, POD_Y[r] + 30], k(2, 4 + r * .4, 5 + r * .4), { c: c1, label: 'log' });
+    fade(pulse(k(2, 4.9 + r * .4, 6 + r * .4)), () => box(COL[1] + 10, POD_Y[r] - 4, PW - 20, 104, { line: c1, lw: 4 }));
+  }
+
+  // step 3: a search over every partition
+  const entry = podAt(2, 2);
+  send([385, 66], entry, k(3, .5, 1.6), { c: C.text, r: 10 });
+  fade(k(3, 1.5, 1.8) * (1 - k(3, 5.6, 6)), () => box(COL[2] + 10, POD_Y[2] - 4, PW - 20, 104, { line: C.text, lw: 3 }));
+  for (let p = 0; p < 3; p++) {
+    const m = podAt(p, 0);
+    send(entry, m, k(3, 1.9, 2.9), { c: C.text });
+    fade(pulse(k(3, 2.8, 3.8)), () => box(COL[p] + 10, POD_Y[0] - 4, PW - 20, 104, { line: C.part[p], lw: 5 }));
+    send(m, entry, k(3, 3.5, 4.5), { c: C.part[p], r: 10 });
+  }
+  fade(k(3, 4.4, 4.7) * (1 - k(3, 5.2, 5.5)), () => pill('merge', entry[0], entry[1], { fill: C.text, c: C.card }));
+  send(entry, [385, 66], k(3, 5.2, 6.4), { c: C.ok, label: 'answer' });
+
+  // step 4: failover
+  fade(crash * (1 - reborn), () => cross(podAt(1, 0)[0], podAt(1, 0)[1], 24, C.bad));
+  fade(k(4, 1.2, 1.6) * (1 - k(4, 5.2, 5.7)), () => {
+    const left = 1 - k.raw(4, 1.4, 5);
+    box(COL[1] + 14, 164, 188, 12, { r: 6, fill: C.line }); box(COL[1] + 14, 164, Math.max(12, 188 * left), 12, { r: 6, fill: C.bad });
+    pill(`lease: ${Math.ceil(10 * left)} s left`, 360, 100, { fill: C.bad });
+  });
+  fade(pulse(k(4, 5, 6.6)), () => box(COL[1] + 8, POD_Y[1] - 6, PW - 16, 108, { line: c1, lw: 6 }));
+  fade(k(4, 5.6, 6), () => pill('new master, generation + 1', 360, 100, { fill: c1 }));
+  for (let j = 0; j < 4; j++) send([360, POD_Y[1]], [360, POD_Y[0] + 80], clamp(k.raw(4, 7.2 + j * .35, 7.9 + j * .35)), { c: c1 });
+}
+
+// ==== 4. Scaling =================================================================================
+const LANE = 90;                             // traffic runs here, between the slot table and the partitions
+const SX = p => 20 + p * 174, SW = 158;
+function drawScaling(k) {
+  const joined = k(2, 1, 1.8), copied = k(3, .8, 5.6), flip = k(4, 3, 3.5), cleaned = k(5, .4, 3.4);
+  const third = k(0, 1, 1.8), thirdFull = k(0, 1.8, 3.2), fill = k(1, .3, 2.6);
+  slots(34, i => [i % 3, 3, i % 6 === 1 ? flip : 0], { label: 'slot table' });
+  const share = [mix(16, 21, fill), mix(16, 25, fill) - 12.5 * cleaned, mix(16, 20, fill), 12.5 * copied];
+  const count = [1680, flip > .5 ? 840 : 1680, 1680, flip > .5 ? 840 : 0];
+  for (let p = 0; p < 4; p++) fade(p === 3 ? joined : 1, () => {
+    const x = SX(p), c = C.part[p];
+    box(x, 120, SW, 420, { fill: C.bg, line: c, lw: p === 3 && flip < .5 ? 2 : 2.5, dash: p === 3 && flip < .5 ? [8, 6] : [], r: 14 });
+    text('partition ' + p, x + SW / 2, 144, { a: 'center', w: 700, c });
+    text(count[p] + ' slots', x + SW / 2, 170, { a: 'center', size: 17, c: C.muted });
+    for (let r = 0; r < 3; r++) fade(r === 2 && p < 3 ? third : 1, () => {
+      const y = 190 + r * 114, full = share[p] * (r === 2 && p < 3 ? thirdFull : 1), hot = p === 1 && full > 24.9;
+      box(x + 10, y, SW - 20, 104, { fill: C.card, line: c, lw: r ? 1.5 : 3.5 });
+      text(r ? 'replica' : 'master', x + 22, y + 22, { size: 18, w: r ? 400 : 700, c: r ? C.muted : c });
+      // memory: the bar is the pod's limit, the mark is the guard at 25%
+      box(x + 22, y + 46, 114, 20, { r: 5, fill: C.line, soft: .5 });
+      if (full > .5) box(x + 22, y + 46, 114 * full / 100, 20, { r: 4, fill: hot ? C.bad : c });
+      line(x + 22 + 28.5, y + 41, x + 22 + 28.5, y + 71, { c: C.text, lw: 2.5 });
+      text(Math.round(full) + '% data', x + 22, y + 86, { size: 16, c: hot ? C.bad : C.muted, w: hot ? 700 : 400 });
+    });
+  });
+  // step 0
+  fade(k(0, .2, .8) * (1 - k(1, 0, .4)), () => pill('replicas: 2 → 3', 280, 568, { fill: C.text, c: C.card, mono: true }));
+  for (let p = 0; p < 3; p++) for (let j = 0; j < 4; j++) send([SX(p) + 120, 280], [SX(p) + 120, 450], k.raw(0, 1.8 + j * .4, 2.7 + j * .4), { c: C.part[p], r: 6 });
+  // step 1: refused
+  const door = [SX(1) + SW / 2, 126], away = [690, LANE];
+  fade(k(1, 2.8, 3.2) * (1 - k(1, 6.2, 6.7)), () => pill('new data refused, reads and deletes still work', 360, 568, { fill: C.bad, size: 17 }));
+  route([away, [door[0], LANE], door], k.raw(1, 2.6, 3.5), { c: C.text, label: 'write' });
+  route([door, [door[0], LANE], away], k.raw(1, 3.5, 4.6), { c: C.bad, label: 'write' });
+  fade(pulse(k(1, 3.3, 4.6)), () => box(SX(1) + 6, 186, SW - 12, 112, { line: C.bad, lw: 5 }));
+  // step 2
+  fade(k(2, 0, .5) * (1 - k(3, 0, .4)), () => pill('helm upgrade --set partitions=4', 360, 568, { fill: C.text, c: C.card, mono: true }));
+  // step 3: copy
+  fade(k(3, .2, .6) * (1 - k(4, 0, .4)), () => pill('copying half of the keys, partition 1 still answers', 360, 568, { fill: C.c1, size: 17 }));
+  for (let j = 0; j < 12; j++) route([[SX(1) + 120, 200], [SX(1) + 120, LANE], [SX(3) + 40, LANE], [SX(3) + 40, 200]], k.raw(3, .8 + j * .38, 2 + j * .38), { c: C.c1 });
+  // step 4: hand over
+  const held = k(4, .8, 1.1) * (1 - k(4, 3.4, 3.7));
+  fade(k(4, .2, .6) * (1 - k(5, 0, .4)), () => pill(flip > .5 ? 'the slots belong to partition 3' : 'writes to the moving keys wait, at most 2 s', 360, 568, { fill: flip > .5 ? C.c3 : C.text, c: flip > .5 ? C.on : C.card, size: 17 }));
+  fade(held, () => { line(SX(1) + 40, 112, SX(1) + 118, 112, { c: C.text, lw: 6 }); });
+  for (let j = 0; j < 4; j++) {
+    const wait = [SX(1) + SW / 2 + j * 26, LANE], a = .5 + j * .45, came = k(4, a, a + .7);
+    const gone = k(4, 3.6 + j * .25, 4.8 + j * .25), dot = { c: C.text, r: 10 };
+    if (came < 1) send(away, wait, came, dot);
+    else if (gone <= 0) { g.beginPath(); g.arc(...wait, 10, 0, 7); g.fillStyle = C.text; g.fill(); }
+    else route([wait, [SX(3) + SW / 2, LANE], [SX(3) + SW / 2, 200]], gone, dot);
+  }
+  // step 5
+  for (let j = 0; j < 9; j++) {
+    const p = k.raw(5, .5 + j * .3, 1.5 + j * .3);
+    if (p > 0 && p < 1) fade(1 - p, () => box(SX(1) + 36 + (j * 37) % 80, 246 + p * 60, 14, 14, { r: 3, fill: C.c1 }));
+  }
+  fade(k(5, 3.4, 4), () => pill('room for new data again', 360, 568, { fill: C.ok }));
+}
+
+// ==== 5. Words and ranking =======================================================================
+// Four records. The terms are what the english analyzer leaves of them: lower case, no stopwords, and
+// the stem of each word (a word under 4 bytes has none).
+const DOCS = [
+  { text: 'The Red Shoes are running', len: 3 },
+  { text: 'Shoes for hiking and running in the hills', len: 4 },
+  { text: 'blue hat', len: 2 },
+  { text: 'red hat', len: 2 },
+];
+const TERMS = { red: [0, 3], shoe: [0, 1], run: [0, 1], hat: [2, 3] };
+// BM25 with the usual k1 = 1.2 and b = 0.75: a rarer term counts more, and so does a shorter field.
+function bm25(query) {
+  const avg = DOCS.reduce((a, d) => a + d.len, 0) / DOCS.length, score = DOCS.map(() => 0);
+  for (const term of query) {
+    const ids = TERMS[term], idf = Math.log(1 + (DOCS.length - ids.length + .5) / (ids.length + .5));
+    for (const i of ids) score[i] += idf * 2.2 / (1 + 1.2 * (.25 + .75 * DOCS[i].len / avg));
+  }
+  return score;
+}
+const SCORES = bm25(['red', 'shoe']);                  // the query `red | shoes`
+const FOUND_BY_QUERY = [0, 3, 1];                      // best first
+// A line of words, with a mark behind the words that `marked` accepts.
+function words(s, x, y, size, marked, alpha) {
+  g.font = `400 ${size}px ${SANS}`;
+  let at = x;
+  for (const w of s.split(' ')) {
+    const wide = g.measureText(w).width;
+    if (marked(w)) fade(alpha, () => box(at - 3, y - size * .8, wide + 6, size * 1.6, { r: 4, fill: C.c1, soft: .5 }));
+    text(w, at, y, { size });
+    at += wide + g.measureText(' ').width;
+  }
+}
+function drawWords(k) {
+  // steps 0 and 1: the analyzer turns a text into terms
+  const analyzer = 1 - k(2, 0, .5);
+  fade(analyzer, () => {
+    const WORDS = ['The', 'Red', 'Shoes', 'are', 'running'], X = [90, 225, 360, 495, 630];
+    text('field title, analyzer english', 360, 30, { a: 'center', c: C.muted, size: 18 });
+    fade(k(0, 0, .6) * (1 - k(0, 1.4, 2)), () => text('"The Red Shoes are running"', 360, 90, { a: 'center', mono: true, size: 24, w: 600 }));
+    text('cut at the word borders', 20, 128, { c: C.muted, size: 17 });
+    text('in lower case', 20, 238, { c: C.muted, size: 17 });
+    text('with the stem of each word', 20, 348, { c: C.muted, size: 17 });
+    text('terms of this record', 20, 458, { c: C.muted, size: 17 });
+    WORDS.forEach((w, i) => {
+      const cut = k(0, 1.6 + i * .15, 2.6 + i * .15), low = k(0, 3.6 + i * .2, 4.8 + i * .2);
+      const stop = (i === 0 || i === 3) ? k(1, .8, 1.8) : 0;
+      fade(cut * (1 - .6 * low), () => pill(w, X[i], mix(90, 160, cut), { fill: C.c0, mono: true, size: 20 }));
+      fade(low * (1 - .85 * stop), () => pill(w.toLowerCase(), X[i], mix(160, 270, low), { fill: stop ? C.muted : C.c0, mono: true, size: 20 }));
+      fade(stop, () => cross(X[i], 270, 22, C.bad));
+    });
+    for (const [i, stem] of [[2, 'shoe'], [4, 'run']]) {
+      const a = k(1, 3 + (i - 2) * .6, 4 + (i - 2) * .6);
+      send([X[i], 290], [X[i], 380], a, { c: C.c1, r: 7 });
+      fade(k(1, 3.7 + (i - 2) * .6, 4.2 + (i - 2) * .6), () => pill(stem, X[i], 380, { fill: C.c1, mono: true, size: 20 }));
+    }
+    fade(k(1, 3.7, 4.4), () => text('red: too short for a stem', 225, 380, { a: 'center', c: C.muted, size: 15 }));
+    const kept = k(1, 5, 5.8);
+    box(20, 484, 680, 62, { fill: C.card, line: C.ok, lw: 2.5, soft: kept });
+    fade(kept, () => ['red', 'shoes', 'shoe', 'running', 'run'].forEach((t, i) => pill(t, 90 + i * 135, 515, { fill: C.ok, mono: true, size: 20 })));
+  });
+
+  // steps 2 to 5: records and the dictionary
+  const shown = k(2, .2, 1), query = ['red', 'shoe'];
+  const RY = i => 64 + i * 130, DY = { red: 90, shoe: 150, run: 210, hat: 270 }, BX = i => 470 + i * 56;
+  const marks = w => ['red', 'shoes'].includes(w.toLowerCase());
+  const hit = k(3, 4.4, 5.2);
+  fade(shown, () => DOCS.forEach((d, i) => {
+    const on = i === 0 || i === 1 ? hit : 0, ranked = k(4, .2, 1);
+    box(20, RY(i), 300, 92, { fill: C.card, line: C.part[i], lw: 2.5 });
+    box(32, RY(i) + 12, 28, 28, { r: 6, fill: C.part[i] });
+    text(i, 46, RY(i) + 27, { a: 'center', w: 700, size: 17, c: C.on });
+    words(d.text, 32, RY(i) + 66, 15, marks, k(5, .4, 1.4) * (i === 2 ? 0 : 1));
+    fade(on * (1 - k(4, 0, .5)), () => box(14, RY(i) - 6, 312, 104, { line: C.ok, lw: 4, r: 14 }));
+    fade(ranked * (1 - k(5, 5, 5.5)), () => {
+      const s = SCORES[i], bar = s * 160;
+      box(350, RY(i) + 34, 340, 24, { r: 6, fill: C.line, soft: .4 });
+      if (s > 0) box(350, RY(i) + 34, Math.max(6, bar * k(4, .6 + i * .3, 2.2 + i * .3)), 24, { r: 6, fill: C.part[i] });
+      else text('no term found', 354, RY(i) + 47, { size: 16, c: C.muted });
+      const rank = FOUND_BY_QUERY.indexOf(i);
+      if (rank >= 0) fade(k(4, 3 + rank * .5, 3.6 + rank * .5), () => text(['1st', '2nd', '3rd'][rank], 690, RY(i) + 20, { a: 'right', w: 700, c: C.part[i] }));
+    });
+  }));
+  // the dictionary
+  fade(shown * (1 - k(4, 0, .6)), () => {
+    text('terms', 350, 40, { w: 700, size: 20 });
+    Object.entries(TERMS).forEach(([term, ids]) => {
+      const y = DY[term];
+      text(term, 350, y + 17, { w: 600, size: 20, mono: true });
+      ids.forEach((id, n) => {
+        const a = k(2, 1.5 + id * .35, 2.3 + id * .35);
+        for (let i = 0; i < 4; i++) bit(BX(i), y, ids.includes(i) ? a : 0, C.part[i], i, 34);
+        send([320, RY(id) + 46], [BX(id) + 17, y + 17], k(2, 1 + id * .6 + n * .1, 2 + id * .6 + n * .1), { c: C.part[id], r: 6 });
+      });
+    });
+    fade(k(2, 4.4, 5), () => text('both the word and its stem are stored', 520, 330, { a: 'center', c: C.muted, size: 17 }));
+  });
+  // step 3: a query word goes through the same analyzer
+  fade(k(3, 0, .5) * (1 - k(4, 0, .4)), () => {
+    const low = k(3, 1.2, 2), stemmed = k(3, 2.4, 3.2);
+    pill('Runs', 450, 410, { fill: C.c0, mono: true, size: 20 });
+    fade(low, () => { send([450, 428], [450, 458], 1, {}); pill('runs', 450, 470, { fill: C.c0, mono: true, size: 20 }); });
+    fade(stemmed, () => { pill('run', 450, 530, { fill: C.c1, mono: true, size: 20 }); });
+    text('typed', 520, 410, { c: C.muted, size: 16 }); text('lower case', 520, 470, { c: C.muted, size: 16 }); text('stem', 520, 530, { c: C.muted, size: 16 });
+    send([450, 488], [450, 512], k(3, 1.6, 2.4), { c: C.c1, r: 6 });
+    send([480, 520], [BX(0) + 17, 227], k(3, 3.2, 4.4), { c: C.c1, r: 8 });
+    fade(k(3, 4, 4.6), () => box(BX(0) - 8, DY.run - 6, 4 * 56 + 4, 46, { line: C.c1, lw: 4 }));
+  });
+  // step 4: the query `red | shoes` and its ranking
+  fade(k(4, 0, .5) * (1 - k(5, 5, 5.5)), () => {
+    pill('red | shoes', 520, 36, { fill: C.text, c: C.card, mono: true, size: 19 });
+    fade(k(4, 4.6, 5.4), () => text('record 3 beats 1: same one word, shorter field', 520, 574, { a: 'center', c: C.muted, size: 16 }));
+  });
+  // step 5: the words that were found are marked
+  fade(k(5, 5, 5.5), () => pill('highlight marks the words that were found', 360, 580, { fill: C.c1, size: 17 }));
+}
+
+// ==== 6. Aggregating =============================================================================
+const SALES = [
+  [['item:1', 'shoes', 30], ['item:2', 'shoes', 20], ['item:3', 'hat', 55]],
+  [['item:4', 'shoes', 40], ['item:5', 'hat', 15], ['item:6', 'bag', 70]],
+];
+const CATS = ['shoes', 'hat', 'bag'];
+const PARTIALS = SALES.map(rows => CATS.flatMap(cat => {
+  const own = rows.filter(r => r[1] === cat);
+  return own.length ? [{ cat, n: own.length, sum: own.reduce((a, r) => a + r[2], 0) }] : [];
+}));
+const MERGED = ['hat', 'shoes', 'bag'].map(cat => {
+  const parts = PARTIALS.flat().filter(p => p.cat === cat), n = parts.reduce((a, p) => a + p.n, 0), sum = parts.reduce((a, p) => a + p.sum, 0);
+  return { cat, n, sum, avg: sum / n };
+});
+const SORTED = [...MERGED].sort((a, b) => b.n - a.n);
+function drawAggregating(k) {
+  const catColour = cat => C.part[CATS.indexOf(cat)];
+  // the pipeline, along the top
+  const active = [[], [0, 1], [0, 1], [2, 3], []];
+  const now = [k(1, 0, .01) > 0 ? 1 : 0, k(2, 0, .01) > 0 ? 2 : 0, k(3, 0, .01) > 0 ? 3 : 0, k(4, 0, .01) > 0 ? 4 : 0].reduce((a, b) => Math.max(a, b), 0);
+  [['group_by @cat', 113], ['count, avg(price)', 286], ['sort_by count', 482], ['limit 2', 632]].forEach(([s, x], i) =>
+    pill(s, x, 30, { fill: active[now].includes(i) ? C.accent : C.line, c: active[now].includes(i) ? C.on : C.muted, mono: true, size: 15 }));
+  fade(k(0, 0, .6), () => text('query *: every record', 360, 62, { a: 'center', c: C.muted, size: 16 }));
+
+  // the two shards, each with its records and, from step 1, its own groups
+  const dim = 1 - .65 * k(2, 4.6, 5.4);
+  SALES.forEach((rows, s) => fade(k(0, .2, 1) * dim, () => {
+    const x = 20 + 350 * s;
+    box(x, 80, 330, 250, { fill: C.bg, line: C.line, lw: 1.5, r: 14 });
+    text('shard ' + s, x + 165, 100, { a: 'center', w: 600, c: C.muted });
+    rows.forEach(([key, cat, price], j) => {
+      const y = 114 + j * 44;
+      box(x + 15, y, 300, 36, { fill: C.card, line: catColour(cat), lw: 2, r: 8 });
+      text(key, x + 28, y + 19, { mono: true, size: 16, w: 600 });
+      text(cat, x + 130, y + 19, { size: 17, c: catColour(cat), w: 700 });
+      text(price, x + 300, y + 19, { a: 'right', size: 17, w: 600 });
+      const a = .3 + (s * 3 + j) * .45, p = k(1, a, a + .9), gi = PARTIALS[s].findIndex(q => q.cat === cat);
+      send([x + 160, y + 36], [x + 70, 256 + gi * 25], p, { c: catColour(cat), r: 6 });
+    });
+    PARTIALS[s].forEach((q, gi) => fade(k(1, .8 + gi * .6 + s * .2, 1.6 + gi * .6 + s * .2), () => {
+      const y = 246 + gi * 25;
+      box(x + 15, y, 300, 22, { r: 6, fill: catColour(q.cat), soft: .18, line: catColour(q.cat), lw: 1.5 });
+      text(`${q.cat}  count ${q.n}  sum ${q.sum}`, x + 28, y + 12, { size: 16, mono: true, c: C.text });
+    }));
+  }));
+
+  // step 2: the groups of the shards are merged, and an average is the whole sum over the whole count
+  fade(k(2, 0, .6), () => {
+    box(20, 350, 680, 230, { fill: C.bg, line: C.line, lw: 1.5, r: 14 });
+    text('merge: counts and sums add', 36, 372, { w: 600, c: C.muted, size: 17 });
+  });
+  const rowY = i => 396 + i * 56;
+  MERGED.forEach((m, i) => {
+    const sorted = SORTED.findIndex(r => r.cat === m.cat), move = k(3, .8, 2.2), gone = sorted === 2 ? k(3, 3.6, 4.6) : 0;
+    const y = mix(rowY(i), rowY(sorted), move), appear = k(2, 1.6 + i * .5, 2.4 + i * .5);
+    fade(appear * (1 - gone), () => {
+      box(36, y, 648, 48, { fill: C.card, line: catColour(m.cat), lw: 2.5 });
+      pill(m.cat, 100, y + 24, { fill: catColour(m.cat), size: 18 });
+      text(`count ${m.n}`, 200, y + 25, { size: 20, w: 600 });
+      text(`sum ${m.sum}`, 340, y + 25, { size: 20, w: 600 });
+      text(`avg ${Number.isInteger(m.avg) ? m.avg : m.avg.toFixed(1)}`, 480, y + 25, { size: 20, w: 700, c: catColour(m.cat) });
+    });
+    PARTIALS.forEach((rows, s) => rows.forEach((q, gi) => {
+      if (q.cat !== m.cat) return;
+      const a = .4 + i * .5 + s * .2;
+      route([[20 + 350 * s + 150, 246 + gi * 25 + 22], [20 + 350 * s + 150, 340], [150, 340], [150, rowY(i) + 24]], k.raw(2, a, a + 1.4), { c: catColour(q.cat), r: 7 });
+    }));
+  });
+  fade(k(2, 5.4, 6) * (1 - k(2, 8.2, 8.8)), () => pill('shoes: 90 ÷ 3 = 30, not the mean of the means, 32.5', 360, 200, { fill: C.text, c: C.card, size: 19 }));
+
+  // step 3: sort, then limit
+  fade(k(3, 3.2, 3.8) * (1 - k(4, 0, .4)), () => pill('limit 2: the third row is dropped', 360, 340, { fill: C.bad, size: 17 }));
+  // step 4: the answer
+  fade(k(4, .3, 1), () => box(30, rowY(0) - 6, 660, 116, { line: C.ok, lw: 4, r: 14 }));
+  fade(k(4, 1.2, 1.8), () => pill('answer: 2 rows', 360, 340, { fill: C.ok, size: 18 }));
+  fade(k(4, 2.8, 3.4), () => text('a big answer is read in batches through a cursor', 360, 590, { a: 'center', c: C.muted, size: 16 }));
+}
+
+// ==== 7. Hashes ==================================================================================
+// A card for one hash: rows are { n: field, v: value, a: how much is shown, hl: 0 to 1 flash }.
+function card(x, y, w, title, c, rows, o = {}) {
+  const h = 46 + Math.max(1, rows.length) * 44 + 8;
+  box(x, y, w, h, { fill: C.card, line: c, lw: 2.5, r: 14 });
+  box(x, y, w, 42, { fill: c, r: 14 });
+  text(title, x + 18, y + 22, { c: C.on, w: 700, size: 21, mono: true });
+  rows.forEach((r, i) => fade(r.a ?? 1, () => {
+    const ry = y + 46 + i * 44;
+    if (r.hl) fade(pulse(r.hl), () => box(x + 6, ry, w - 12, 40, { r: 8, fill: o.flash ?? C.c1, soft: .35 }));
+    text(r.n, x + 18, ry + 21, { c: C.muted, size: 19 });
+    text(r.v, x + (o.vx ?? 160), ry + 21, { w: 600, size: 20 });
+  }));
+  return h;
+}
+function call(s, y = 30) { pill(s, 360, y, { fill: C.text, c: C.card, mono: true, size: 16 }); }
+function drawHashes(k) {
+  const n = Math.round;
+  // the call that is shown in each step
+  const cmd = ['hash_set("item:1", title, price)', 'hash_set("item:1", price = 25, color = red)', 'hash_increment("item:1", "stock", 1)',
+    'hash_set_many([item:2, item:3, item:4])', 'hash_remove("item:3", fields)', 'list_keys("item:*")'];
+  const step = [0, 1, 2, 3, 4, 5].reduce((a, i) => k(i, 0, .01) > 0 ? i : a, 0);
+  fade(1, () => call(cmd[step]));
+  // steps 0 to 2: one hash that is written, merged and counted
+  const main = 1 - k(3, 0, .5);
+  fade(main, () => {
+    const set2 = k(1, 1.8, 2.4) > .5, inc = (k(2, 1.6, 2) > .5) + (k(2, 3, 3.4) > .5);
+    const rows = [
+      { n: 'title', v: 'red shoes', a: k(0, 1, 1.8), hl: pulse(k(0, 1, 2.2)) * 1 },
+      { n: 'price', v: set2 ? '25' : '30', a: k(0, 2, 2.8), hl: k(0, 2, 3) * (1 - k(0, 3, 3.1)) || pulse(k(1, 1.5, 2.8)) },
+      { n: 'color', v: 'red', a: k(1, 2.6, 3.2), hl: pulse(k(1, 2.6, 3.8)) },
+      { n: 'stock', v: String(5 + inc), a: k(2, .4, 1), hl: pulse(k(2, 1.4, 2.4)) + pulse(k(2, 2.8, 3.8)) },
+      { n: 'brand', v: 'nike', a: k(2, 5.6, 6.2), hl: pulse(k(2, 5.6, 6.8)) },
+    ];
+    const h = card(60, 80, 600, 'item:1', C.c0, rows);
+    fade(k(0, 0, .6) * (1 - k(0, 1, 1.5)) * (1 - k(1, 0, .1)), () => pill('a new hash: only the fields you name', 360, 400, { fill: C.c0, size: 18 }));
+    fade(k(1, 3.4, 4) * (1 - k(2, 0, .2)), () => pill('price changed, color added, title untouched', 360, 120 + h + 30, { fill: C.c0, size: 17 }));
+    fade(k(2, 3.6, 4.2) * (1 - k(2, 4.8, 5.2)), () => { call('hash_set_if_absent("item:1", "color", "blue")', 400); });
+    fade(k(2, 4.6, 5.2) * (1 - k(2, 6.6, 7)), () => pill('color exists: nothing written', 360, 450, { fill: C.bad, size: 18 }));
+    fade(k(2, 6.2, 6.8), () => pill('brand was absent: written', 360, 450, { fill: C.ok, size: 18 }));
+  });
+  // step 3: many hashes in one call
+  fade(k(3, .3, .9) * (1 - k(4, 0, .4)), () => {
+    [['item:2', 'ok', C.c0], ['item:3', 'ok', C.c2], ['item:4', 'bad', C.c3]].forEach(([key, st, c], i) => {
+      const x = 30 + i * 225, a = k(3, .8 + i * .6, 1.6 + i * .6), y = 110 + (1 - a) * -40;
+      fade(a, () => {
+        card(x, y, 205, key, st === 'bad' ? C.bad : c, [{ n: 'title', v: st === 'bad' ? '…' : 'item' }, { n: 'price', v: st === 'bad' ? '?' : String(10 + i * 7) }], { vx: 90 });
+        if (st === 'ok') fade(k(3, 3 + i * .5, 3.8 + i * .5), () => pill('written', x + 102, y + 150, { fill: C.ok, size: 17 }));
+      });
+    });
+    fade(k(3, 4.4, 5), () => pill('rejected', 30 + 2 * 225 + 102, 150 + 110, { fill: C.bad, size: 17 }));
+    fade(k(3, 5.4, 6.2), () => text('the others are written, and the call says which entry was refused', 360, 410, { a: 'center', c: C.muted, size: 17 }));
+  });
+  // step 4: the last field is gone, so is the hash
+  fade(k(4, .3, .9) * (1 - k(5, 0, .4)), () => {
+    const a = k(4, 1.4, 2), b = k(4, 3.2, 3.8), gone = k(4, 4.6, 5.4);
+    fade(1 - gone, () => {
+      const rows = [{ n: 'title', v: 'red hat', a: 1 - a }, { n: 'price', v: '55', a: 1 - b }];
+      card(150, 110, 420, 'item:3', C.c2, rows);
+      fade(a * (1 - b), () => cross(570 - 40, 156, 16, C.bad));
+      fade(b, () => cross(570 - 40, 200, 16, C.bad));
+    });
+    fade(gone, () => pill('the last field is gone: so is the hash', 360, 220, { fill: C.bad, size: 19 }));
+  });
+  // step 5: keys that match a glob
+  fade(k(5, .4, 1), () => {
+    const keys = ['item:1', 'user:7', 'item:2', 'cart:9'];
+    keys.forEach((key, i) => {
+      const y = 120 + i * 70, hit = key.startsWith('item:'), a = k(5, 1.2 + i * .2, 2 + i * .2), m = k(5, 3 + i * .3, 3.8 + i * .3);
+      fade(a, () => {
+        box(120, y, 480, 52, { fill: C.card, line: hit ? C.ok : C.line, lw: hit ? 3 : 1.5 });
+        text(key, 150, y + 27, { mono: true, size: 22, w: 600, c: hit ? C.text : C.muted });
+        fade(m, () => hit ? pill('item:*', 540, y + 27, { fill: C.ok, mono: true, size: 16 }) : text('no', 540, y + 27, { a: 'center', c: C.muted }));
+      });
+    });
+    fade(k(5, 5, 5.8), () => text('the answer is the whole set: there is no page of keys', 360, 440, { a: 'center', c: C.muted, size: 17 }));
+  });
+}
+
+// ==== 8. Indexes =================================================================================
+function drawIndexes(k) {
+  const KEYS = [['item:1', 'red shoes', 'shoes,sale', '30'], ['item:2', 'blue hat', 'hats', '18'], ['user:1', 'Ann', '', ''], ['item:3', 'red hat', 'hats,new', '0']];
+  // steps 0, 2, 3: the hashes on the left, the indexes on the right
+  const fields = k(1, 0, .6);
+  const inFirst = k(0, 3, 3.8), idx = 1 - k(1, 0, .5);
+  KEYS.forEach(([key, title, cat, price], i) => {
+    const y = 40 + i * 88, hit = key.startsWith('item:'), m = k(0, 1 + i * .5, 2 + i * .5);
+    fade(idx, () => {
+      box(20, y, 210, 72, { fill: C.card, line: hit && m > .5 ? C.accent : C.line, lw: hit && m > .5 ? 3 : 1.5 });
+      text(key, 36, y + 24, { mono: true, size: 19, w: 700 });
+      text(title || '', 36, y + 52, { size: 16, c: C.muted });
+      if (hit) send([230, y + 36], [440, 180], k(0, 2.4 + i * .5, 3.4 + i * .5), { c: C.accent, r: 7 });
+      else fade(k(0, 2 + i * .1, 2.6), () => text('not for this index', 245, y + 36, { size: 16, c: C.muted }));
+    });
+  });
+  fade(idx * k(0, .4, 1), () => {
+    box(440, 80, 250, 200, { fill: C.bg, line: C.accent, lw: 3, r: 14 });
+    text('index shop', 565, 106, { a: 'center', w: 700, c: C.accent });
+    text('prefix "item:"', 565, 134, { a: 'center', mono: true, size: 17 });
+    text('title: text · cat: tag · price: numeric', 565, 160, { a: 'center', size: 14, c: C.muted });
+  });
+  fade(idx * k(0, 3.2, 4), () => text('a hash joins on its own, in the same write', 565, 310, { a: 'center', c: C.muted, size: 16 }));
+  // step 1: how each field type is held
+  fade(fields * (1 - k(2, 0, .4)), () => {
+    text('item:1', 20, 30, { mono: true, size: 21, w: 700 });
+    const cols = [['title · text', C.c0, ['red', 'shoe', 'shoes'], 'its words'], ['cat · tag', C.c1, ['shoes', 'sale'], 'whole values, split at ","'], ['price · numeric', C.c2, ['…', '20', '30', '40', '…'], 'in order, for ranges and sorting']];
+    cols.forEach(([name, c, vals, note], i) => {
+      const x = 20 + i * 235, a = k(1, 1 + i * 1.6, 2 + i * 1.6);
+      fade(a, () => {
+        box(x, 60, 215, 400, { fill: C.card, line: c, lw: 2.5, r: 14 });
+        text(name, x + 107, 86, { a: 'center', w: 700, c });
+        vals.forEach((v, j) => pill(v, x + 107, 150 + j * 56, { fill: v === '30' ? c : C.line, c: v === '30' ? C.on : C.text, mono: true, size: 18 }));
+        text(note, x + 107, 430, { a: 'center', size: 14, c: C.muted });
+      });
+    });
+  });
+  // step 2: a filter, and a hash that starts to pass
+  const pass = k(2, 5, 5.8);
+  fade(k(2, 0, .6) * (1 - k(3, 0, .4)), () => {
+    text('index shop with filter @price > 0', 360, 40, { a: 'center', w: 700, c: C.accent });
+    box(60, 80, 270, 90, { fill: C.card, line: C.line, lw: 1.5 }); text('item:3  price 0', 80, 125, { mono: true, size: 20, w: 600 });
+    box(400, 80, 270, 300, { fill: C.bg, line: C.accent, lw: 3, r: 14 }); text('index', 535, 106, { a: 'center', w: 700, c: C.accent });
+    fade(k(2, 1, 1.6) * (1 - pass), () => pill('fails the filter: a plain hash', 195, 215, { fill: C.bad, size: 16 }));
+    fade(k(2, 3, 3.6) * (1 - pass), () => { box(60, 80, 270, 90, { line: C.c1, lw: 4 }); text('price 0 → 5', 195, 70, { a: 'center', c: C.c1, w: 700 }); });
+    send([330, 125], [440, 200], k(2, 4.4, 5.6), { c: C.ok, r: 8 });
+    fade(pass, () => { box(420, 150, 230, 60, { fill: C.card, line: C.ok, lw: 2.5 }); text('item:3', 440, 180, { mono: true, size: 20, w: 700 }); });
+    fade(pass, () => pill('it joins when it starts to pass', 360, 440, { fill: C.ok, size: 18 }));
+  });
+  // step 3: two indexes, one alias
+  fade(k(3, 0, .5) * (1 - k(4, 0, .4)), () => {
+    box(20, 70, 210, 80, { fill: C.card, line: C.accent, lw: 2.5 }); text('item:1', 36, 100, { mono: true, size: 20, w: 700 }); text('red shoes', 36, 128, { size: 16, c: C.muted });
+    [['shop', 'title, cat, price', C.c0], ['cats', 'cat', C.c1]].forEach(([name, f, c], i) => {
+      const y = 50 + i * 190, a = k(3, .6 + i * .8, 1.6 + i * .8);
+      fade(a, () => {
+        box(360, y, 330, 160, { fill: C.bg, line: c, lw: 3, r: 14 });
+        text(`index ${name}`, 380, y + 28, { w: 700, c, size: 20 }); text(`prefix "item:", fields: ${f}`, 380, y + 54, { size: 15, c: C.muted });
+        box(380, y + 76, 290, 60, { fill: C.card, line: c, lw: 2 }); text('item:1 (own copy)', 400, y + 106, { mono: true, size: 17, w: 600 });
+      });
+      send([230, 110], [360, y + 106], k(3, .8 + i * .8, 1.8 + i * .8), { c, r: 7 });
+    });
+    const al = k(3, 4.2, 5);
+    fade(al, () => { pill('alias "live"', 130, 300, { fill: C.text, c: C.card, mono: true, size: 17 }); send([180, 300], [360, 130], 1, {}); line(180, 300, 360, 130, { c: C.text, dash: [6, 5] }); });
+    fade(k(3, 5.6, 6.4), () => text('an alias is a second name; update_alias moves it to another index', 360, 480, { a: 'center', size: 16, c: C.muted }));
+  });
+  // step 4: alter, drop
+  fade(k(4, 0, .5) * (1 - k(5, 0, .4)), () => {
+    box(60, 60, 600, 260, { fill: C.bg, line: C.accent, lw: 3, r: 14 }); text('index shop', 90, 90, { w: 700, c: C.accent });
+    ['title', 'cat', 'price'].forEach((f, i) => pill(f, 150 + i * 110, 140, { fill: C.line, c: C.text, size: 17 }));
+    const added = k(4, 1.2, 2);
+    fade(added, () => pill('brand', 480, 140, { fill: C.c1, size: 17 }));
+    const rebuilt = k(4, 2, 5);
+    box(90, 190, 540, 30, { r: 8, fill: C.line, soft: .5 }); box(90, 190, 540 * rebuilt, 30, { r: 8, fill: C.c1 });
+    text(rebuilt < 1 ? 'old hashes are indexed under the new field, in a second copy until done' : 'every hash is indexed under brand', 360, 252, { a: 'center', size: 16, c: C.muted });
+    fade(k(4, .2, .8) * (1 - k(4, 1, 1.2)), () => text('alter_index: add field brand', 360, 40, { a: 'center', mono: true, size: 17, w: 600 }));
+    fade(k(4, 5.4, 6), () => pill('searches go on while it is rebuilt', 360, 380, { fill: C.ok, size: 17 }));
+  });
+  fade(k(5, 0, .5), () => {
+    box(60, 60, 280, 150, { fill: C.bg, line: C.bad, lw: 3, r: 14, dash: [8, 6] }); text('index shop: dropped', 200, 95, { a: 'center', w: 700, c: C.bad });
+    const keep = k(5, 1.5, 2.2);
+    ['item:1', 'item:2'].forEach((key, i) => { box(400, 60 + i * 80, 260, 60, { fill: C.card, line: C.ok, lw: 2.5 }); text(key, 430, 90 + i * 80, { mono: true, size: 20, w: 700 }); });
+    fade(keep, () => text('the hashes stay as plain hashes', 530, 230, { a: 'center', c: C.ok, size: 16, w: 600 }));
+    fade(k(5, 3.2, 4), () => { ['item:1', 'item:2'].forEach((_, i) => cross(630, 90 + i * 80, 14, C.bad)); text('with delete_docs they go too', 530, 280, { a: 'center', c: C.bad, size: 16, w: 600 }); });
+  });
+}
+
+
+// ==== 9. The query language ======================================================================
+const SHOP = [
+  { title: 'red shoes', cat: 'shoes,sale', price: 30 }, { title: 'blue shoes', cat: 'shoes', price: 20 },
+  { title: 'red hat', cat: 'hats,new', price: 55 }, { title: 'running shoes', cat: 'shoes,new', price: 12 },
+  { title: 'blue hat', cat: 'hats,sale', price: 18 }, { title: 'red laces', cat: 'acc', price: 5 },
+];
+const ids = f => SHOP.flatMap((r, i) => f(r) ? [i] : []);
+const hasWord = (r, w) => r.title.split(' ').includes(w), hasTag = (r, t) => r.cat.split(',').includes(t);
+const QSTEPS = [
+  { q: 'shoes', parts: [], final: ids(r => hasWord(r, 'shoes')), note: 'a word of the title' },
+  { q: '@cat:{sale|new}', parts: [], final: ids(r => hasTag(r, 'sale') || hasTag(r, 'new')), note: 'a tag: one of these values' },
+  { q: '@price:[10 40]', parts: [], final: ids(r => r.price >= 10 && r.price <= 40), note: 'a numeric range' },
+  { q: '@cat:{shoes} @price:[10 40] -blue', parts: [['@cat', ids(r => hasTag(r, 'shoes'))], ['@price', ids(r => r.price >= 10 && r.price <= 40)], ['-blue', ids(r => !hasWord(r, 'blue'))]], final: ids(r => hasTag(r, 'shoes') && r.price >= 10 && r.price <= 40 && !hasWord(r, 'blue')), note: 'AND keeps what is in all, - takes away' },
+  { q: '%hatt%  lac*  "red shoes"', parts: [['%hatt%', ids(r => hasWord(r, 'hat'))], ['lac*', ids(r => r.title.split(' ').some(w => w.startsWith('lac')))], ['"red shoes"', ids(r => r.title.includes('red shoes'))]], final: null, note: 'fuzzy, prefix, phrase: each alone' },
+  { q: 'shoes ~sale', parts: [['shoes', ids(r => hasWord(r, 'shoes'))], ['~sale', ids(r => hasTag(r, 'sale'))], ['score', []]], final: null, hit: ids(r => hasWord(r, 'shoes')), note: 'a should part raises the score, never the set' },
+];
+function drawQueries(k) {
+  const step = QSTEPS.findLastIndex((_, i) => k(i, 0, .01) > 0), q = QSTEPS[Math.max(0, step)];
+  const RY = i => 120 + i * 62;
+  fade(1, () => {
+    box(20, 14, 680, 52, { fill: C.card, line: C.accent, lw: 2.5, r: 12 });
+    text(q.q, 360, 41, { a: 'center', mono: true, size: 24, w: 700 });
+  });
+  text('title', 56, 100, { c: C.muted, size: 15 }); text('cat', 232, 100, { c: C.muted, size: 15 }); text('price', 362, 100, { c: C.muted, size: 15 });
+  const cols = q.parts.length ? [...q.parts, ...(q.final ? [['match', q.final]] : [])] : [['match', q.final]];
+  const W = 640 - 420, cw = Math.min(76, W / cols.length);
+  SHOP.forEach((r, i) => {
+    const y = RY(i), hit = (q.final ?? q.hit)?.includes(i) ?? false;
+    box(20, y, 400, 52, { fill: C.card, line: hit ? C.ok : C.line, lw: hit ? 3 : 1.5 });
+    text(i, 36, y + 27, { w: 700, c: C.part[i % 4], size: 17 });
+    text(r.title, 56, y + 27, { size: 18 }); text(r.cat, 232, y + 27, { size: 16, c: C.muted }); text(r.price, 362, y + 27, { size: 17, c: C.muted });
+  });
+  cols.forEach(([label, list], j) => {
+    const x = 436 + j * (cw + 4), a = k(Math.max(0, step), .8 + j * .9, 1.6 + j * .9);
+    fade(a, () => {
+      text(label, x + cw / 2, 100, { a: 'center', size: label.length > 8 ? 11 : 13, c: C.muted, mono: true });
+      SHOP.forEach((_, i) => {
+        const on = list.includes(i), last = j === cols.length - 1 && q.final;
+        const c = last ? C.ok : C.part[j % 4];
+        box(x + 4, RY(i) + 8, cw - 8, 36, { r: 8, fill: on ? c : C.line, soft: on ? 1 : .35 });
+        if (on) text('✓', x + cw / 2, RY(i) + 27, { a: 'center', c: C.on, w: 700, size: 20 });
+      });
+    });
+  });
+  // should: bars of the score
+  if (step === 5) fade(k(5, 3, 4), () => SHOP.forEach((r, i) => { if (!hasWord(r, 'shoes')) return; const s = 1 + (hasTag(r, 'sale') ? .8 : 0); box(436 + 2 * 80 + 6, RY(i) + 18, 52 * s * k(5, 3, 4), 16, { r: 5, fill: C.c1 }); }));
+  fade(k(Math.max(0, step), 1, 1.8), () => text(q.note, 360, 560, { a: 'center', c: C.muted, size: 17 }));
+}
+
+// ==== 10. Pages and cursors =====================================================================
+function drawPaging(k) {
+  const letters = 'ABCDEFGHIJ'.split('');
+  const row = (i, x, y, c, h = 34) => { box(x, y, 150, h, { r: 8, fill: C.card, line: c, lw: 2 }); text(letters[i], x + 75, y + h / 2 + 1, { a: 'center', w: 700, c, size: 18 }); };
+  const Y = i => 50 + i * 44;
+  // steps 0 and 1: limit(offset, count)
+  fade(1 - k(2, 0, .4), () => {
+    const ins = k(1, 2.5, 3.5), page = k(0, 2.5, 3.5);
+    text('sorted rows', 95, 30, { a: 'center', c: C.muted, size: 16 });
+    for (let i = 0; i < 8; i++) row(i, 20, Y(i) + ins * 44, C.part[i % 4]);
+    fade(ins, () => { box(20, Y(0), 150, 34, { r: 8, fill: C.c1 }); text('new', 95, Y(0) + 18, { a: 'center', c: C.on, w: 700 }); });
+    box(14, mix(Y(0), Y(4), page) - 5, 162, 4 * 44 - 2, { line: C.accent, lw: 4, r: 10 });
+    fade(k(0, .5, 1), () => text(page > .5 ? 'limit(4, 4): page 2' : 'limit(0, 4): page 1', 200, 130, { mono: true, size: 18, w: 700, c: C.accent }));
+    fade(k(0, 4.5, 5.2) * (1 - k(1, 0, .4)), () => text('every shard and partition hands over offset + count rows,', 200, 330, { size: 15, c: C.muted }));
+    fade(k(0, 4.5, 5.2) * (1 - k(1, 0, .4)), () => text('so a deep page is slow', 200, 354, { size: 15, c: C.muted }));
+    fade(k(1, 4.4, 5.2), () => pill('D comes on page 2 again', 440, Y(4) + 40, { fill: C.bad, size: 17 }));
+  });
+  // step 2: a page token
+  fade(k(2, 0, .5) * (1 - k(3, 0, .4)), () => {
+    const ins = k(2, 3.2, 4);
+    for (let i = 0; i < 8; i++) row(i, 20, Y(i) + ins * 44, C.part[i % 4]);
+    fade(ins, () => { box(20, Y(0), 150, 34, { r: 8, fill: C.c1 }); text('new', 95, Y(0) + 18, { a: 'center', c: C.on, w: 700 }); });
+    fade(k(2, 1, 1.8), () => { const y = Y(4) - 5 + ins * 44; line(14, y, 176, y, { c: C.c2, lw: 5 }); pill('token: after D', 290, y, { fill: C.c2, size: 17 }); });
+    fade(k(2, 4.4, 5.2), () => { box(14, Y(4) + 44 - 5, 162, 4 * 44 - 2, { line: C.accent, lw: 4, r: 10 }); pill('page 2 goes on after D', 400, Y(4) + 44 + 60, { fill: C.ok, size: 17 }); });
+    fade(k(2, 3.2, 3.8), () => text('a write before the mark shifts nothing', 360, 470, { a: 'center', size: 16, c: C.muted }));
+  });
+  // step 3: a cursor holds the rows and hands them out in batches
+  fade(k(3, 0, .5), () => {
+    box(20, 40, 300, 340, { fill: C.bg, line: C.c0, lw: 3, r: 14 }); text('the pod that opened the cursor', 170, 62, { a: 'center', w: 700, c: C.c0, size: 16 });
+    box(440, 40, 240, 340, { fill: C.bg, line: C.line, lw: 1.5, r: 14 }); text('your app', 560, 62, { a: 'center', w: 700, c: C.muted });
+    for (let i = 0; i < 8; i++) {
+      const batch = Math.floor(i / 3), go = k(3, 2 + batch * 1.8, 3.2 + batch * 1.8);
+      row(i, mix(40, 470, go), 90 + i * 34, C.part[batch], 28);
+    }
+    [0, 1, 2].forEach(b => fade(k(3, 1.8 + b * 1.8, 2.4 + b * 1.8) * (1 - k(3, 3.4 + b * 1.8, 3.8 + b * 1.8)), () => pill(`cursor_read: batch ${b + 1}`, 170, 400, { fill: C.c0, mono: true, size: 16 })));
+    fade(k(3, 6.4, 7), () => pill('a short batch: the end', 560, 400, { fill: C.ok, size: 17 }));
+    fade(k(3, 7.4, 8), () => text('an idle cursor is freed after 5 minutes (at most 128 open per index)', 360, 450, { a: 'center', size: 15, c: C.muted }));
+  });
+}
+
+
+// ==== 11. Suggestions ============================================================================
+const SUGGEST = [['shoes', 5], ['shop', 3], ['shorts', 2], ['ship', 1]];
+function drawSuggest(k) {
+  const stage = [0, 1, 2, 3].reduce((a, i) => k(i, 0, .01) > 0 ? i : a, 0);
+  const bump = k(3, .6, 1.6), gone = k(3, 3, 3.8);
+  const score = ([w, s]) => s + (w === 'shop' ? 4 * bump : 0);
+  const rank = (list, f) => list.map(x => x[0]).sort((a, b) => f(SUGGEST.find(s => s[0] === b)) - f(SUGGEST.find(s => s[0] === a)));
+  const before = rank(SUGGEST, s => s[1]), after = rank(SUGGEST, score => score[1] + (score[0] === 'shop' ? 4 : 0));
+  const typed = ['', 'sho', 'shi', 'shi'][stage];
+  box(20, 20, 420, 52, { fill: C.card, line: C.accent, lw: 2.5, r: 12 });
+  fade(stage >= 1 ? 1 : 0, () => text(typed, 40, 47, { mono: true, size: 24, w: 700 }));
+  fade(1, () => {
+    const cmd = ['suggest_add("search", "shoes", 5) …', 'suggest_get("search", "sho")', k(2, 3.2, 3.6) > .5 ? 'suggest_get("search", "shi", fuzzy)' : 'suggest_get("search", "shi")', 'suggest_add(… "shop", 4, incr)  ·  suggest_delete("ship")'][stage];
+    text(cmd, 20, 94, { mono: true, size: 15, c: C.accent, w: 700 });
+  });
+  SUGGEST.forEach(([word, base], n) => {
+    const born = k(0, .6 + n * .9, 1.4 + n * .9);
+    const lit = stage === 1 ? word.startsWith('sho') : stage === 2 ? (k(2, 3.2, 3.6) > .5 || word.startsWith('shi')) : true;
+    const y = 120 + mix(before.indexOf(word), after.indexOf(word), bump) * 78, c = C.part[n];
+    fade(born * (lit ? 1 : .25) * (word === 'ship' ? 1 - gone : 1), () => {
+      box(20, y, 560, 60, { fill: C.card, line: c, lw: 2.5, r: 12 });
+      text(word, 44, y + 31, { size: 24, w: 700, mono: true });
+      box(220, y + 22, 280, 16, { r: 6, fill: C.line, soft: .4 }); box(220, y + 22, 34 * score([word, base]), 16, { r: 6, fill: c });
+      text(Math.round(score([word, base])), 560, y + 31, { a: 'right', size: 22, w: 700, c: C.muted });
+    });
+  });
+  fade(k(1, 2.5, 3.2) * (1 - k(2, 0, .2)), () => pill('best score first: 1 shoes, 2 shop, 3 shorts', 360, 480, { fill: C.ok, size: 16 }));
+  fade(k(2, 1.4, 2) * (1 - k(2, 3, 3.3)), () => pill('only "ship" starts with "shi"', 360, 480, { fill: C.text, c: C.card, size: 16 }));
+  fade(k(2, 4.4, 5.2) * (1 - k(3, 0, .3)), () => pill('one edit in the prefix is allowed: "sho" is one edit from "shi"', 360, 480, { fill: C.c1, size: 16 }));
+  fade(k(3, 4.2, 5), () => pill('3 strings left: suggest_len', 360, 480, { fill: C.text, c: C.card, size: 16 }));
+}
+
+// ==== 12. Synonyms and languages =================================================================
+function drawSynonyms(k) {
+  // step 0: a group of words that find each other
+  fade(1 - k(2, 0, .4), () => {
+    const g0 = k(0, .4, 1.2);
+    fade(g0, () => {
+      box(190, 30, 340, 90, { fill: C.bg, line: C.accent, lw: 3, r: 14, dash: [8, 6] });
+      text('group "cars"', 360, 52, { a: 'center', c: C.accent, w: 700, size: 17 });
+      pill('car', 280, 92, { fill: C.c0, mono: true, size: 20 }); pill('auto', 440, 92, { fill: C.c1, mono: true, size: 20 });
+    });
+    box(60, 190, 250, 72, { fill: C.card, line: C.line, lw: 1.5 }); text('item:1', 80, 212, { mono: true, size: 17, w: 700 }); text('red auto', 80, 242, { size: 20 });
+    box(60, 290, 250, 72, { fill: C.card, line: C.line, lw: 1.5 }); text('item:2', 80, 312, { mono: true, size: 17, w: 700 }); text('red car', 80, 342, { size: 20 });
+    fade(k(0, 2, 2.6), () => text('query: red car', 520, 200, { a: 'center', mono: true, size: 20, w: 700 }));
+    send([430, 215], [330, 140], k(0, 3, 4), { c: C.accent, r: 7 });
+    fade(k(0, 4, 4.8), () => { box(60, 190, 250, 72, { line: C.ok, lw: 4 }); box(60, 290, 250, 72, { line: C.ok, lw: 4 }); pill('both found', 520, 300, { fill: C.ok, size: 18 }); });
+    // step 1: only plain words widen
+    fade(k(1, 0, .6), () => {
+      [['car', true], ['"car"', false], ['car*', false], ['%car%', false], ['@cat:{car}', false]].forEach(([q, on], i) => {
+        const a = k(1, .4 + i * .8, 1.2 + i * .8);
+        fade(a, () => { pill(q, 120 + (i % 3) * 200 + (i > 2 ? 100 : 0) - (i > 2 ? 0 : 0), 430 + Math.floor(i / 3) * 60, { fill: on ? C.ok : C.line, c: on ? C.on : C.text, mono: true, size: 17 }); });
+      });
+      fade(k(1, 5, 5.8), () => text('only plain words are widened: what is quoted or patterned matches what was typed', 360, 560, { a: 'center', c: C.muted, size: 15 }));
+    });
+  });
+  // step 2: one field in several languages
+  fade(k(2, 0, .5), () => {
+    box(20, 30, 380, 150, { fill: C.card, line: C.accent, lw: 2.5, r: 14 });
+    text('item:1', 40, 56, { mono: true, size: 19, w: 700 });
+    text('description.en', 40, 92, { c: C.muted, size: 16, mono: true }); text('running shoes', 200, 92, { size: 18, w: 600 });
+    text('description.es', 40, 130, { c: C.muted, size: 16, mono: true }); text('zapatos para correr', 200, 130, { size: 18, w: 600 });
+    const a = k(2, 1, 2);
+    fade(a, () => {
+      box(420, 30, 280, 70, { fill: C.bg, line: C.c0, lw: 3, r: 12 }); text('en · english', 560, 55, { a: 'center', w: 700, c: C.c0 }); text('run, shoe, running …', 560, 82, { a: 'center', size: 15, c: C.muted });
+      box(420, 120, 280, 70, { fill: C.bg, line: C.c1, lw: 3, r: 12 }); text('es · spanish', 560, 145, { a: 'center', w: 700, c: C.c1 }); text('zapato, correr …', 560, 172, { a: 'center', size: 15, c: C.muted });
+    });
+    send([400, 92], [420, 65], k(2, 1.2, 2), { c: C.c0, r: 6 }); send([400, 130], [420, 155], k(2, 1.4, 2.2), { c: C.c1, r: 6 });
+    text('each version is a field of its own, read with its own analyzer', 360, 230, { a: 'center', c: C.muted, size: 16 });
+    const q = [['language "en"', 'shoes', C.c0, 'finds item:1'], ['language "es"', 'zapato', C.c1, 'finds item:1'], ['no language', 'shoes', C.accent, 'looks in every version']];
+    q.forEach(([l, w, c, r], i) => fade(k(2, 3 + i * 1.6, 3.8 + i * 1.6), () => {
+      box(40, 280 + i * 90, 640, 70, { fill: C.card, line: c, lw: 2.5 });
+      text(l, 60, 306 + i * 90, { c, w: 700, size: 18 }); text(`"${w}"`, 60, 334 + i * 90, { mono: true, size: 19, w: 600 });
+      text(r, 660, 320 + i * 90, { a: 'right', size: 17, c: C.ok, w: 700 });
+    }));
+  });
+}
+
+// ==== 13. Analyzers ==============================================================================
+function drawAnalyzers(k) {
+  const chips = (list, x, y, c, a, o = {}) => list.forEach((t, i) => fade(k(...a(i)), () => pill(t, x + i * (o.dx ?? 110), y, { fill: c, mono: true, size: o.size ?? 17 })));
+  // step 0: the same text under three analyzers
+  fade(1 - k(1, 0, .4), () => {
+    text('"Running Shoes"', 360, 36, { a: 'center', mono: true, size: 25, w: 700 });
+    [['english', ['running', 'run', 'shoes', 'shoe'], C.c0, 'words, lower case, with stems'], ['standard', ['running', 'shoes'], C.c1, 'the same, without stems'], ['keyword', ['Running Shoes'], C.c2, 'the whole value is one term']].forEach(([name, terms, c, note], r) => {
+      const y = 90 + r * 140;
+      fade(k(0, .6 + r * 1.6, 1.4 + r * 1.6), () => {
+        box(20, y, 680, 120, { fill: C.card, line: c, lw: 2.5, r: 14 });
+        text(name, 40, y + 28, { w: 700, size: 22, c }); text(note, 40, y + 56, { c: C.muted, size: 16 });
+        terms.forEach((t, i) => pill(t, 150 + i * 135 + (terms.length === 1 ? 80 : 0), y + 90, { fill: c, mono: true, size: 18 }));
+      });
+    });
+  });
+  // step 1: a custom analyzer: a tokenizer and filters, in order
+  fade(k(1, 0, .5) * (1 - k(2, 0, .4)), () => {
+    text('analyzer "prefixes": tokenizer, then filters', 360, 36, { a: 'center', w: 700, size: 20 });
+    const stages = [['edge_ngram 2 to 5', 'tokenizer: the start of a word', C.c0], ['lowercase', 'filter', C.c1]];
+    stages.forEach(([n, t, c], i) => fade(k(1, .4 + i * .8, 1.2 + i * .8), () => { box(60 + i * 310, 70, 290, 76, { fill: C.card, line: c, lw: 2.5 }); text(n, 205 + i * 310, 100, { a: 'center', w: 700, c }); text(t, 205 + i * 310, 126, { a: 'center', size: 15, c: C.muted }); if (i) line(350, 108, 370, 108, { lw: 3 }); }));
+    fade(k(1, 2.6, 3.2), () => { text('Shoes', 360, 190, { a: 'center', mono: true, size: 24, w: 700 }); });
+    chips(['Sh', 'Sho', 'Shoe', 'Shoes'], 150, 250, C.c0, i => [1, 3.4 + i * .4, 4 + i * .4], { dx: 140 });
+    chips(['sh', 'sho', 'shoe', 'shoes'], 150, 330, C.c1, i => [1, 5.4 + i * .3, 6 + i * .3], { dx: 140 });
+    text('terms', 20, 250, { c: C.muted, size: 15 }); text('lower case', 20, 330, { c: C.muted, size: 15 });
+    fade(k(1, 7, 7.6), () => { box(100, 380, 520, 90, { fill: C.card, line: C.ok, lw: 3 }); text('search "sho"', 130, 410, { mono: true, size: 20, w: 700 }); text('finds "Shoes": it is one of its terms', 130, 444, { size: 18, c: C.ok, w: 700 }); });
+    fade(k(1, 8, 8.8), () => text('ngram finds the middle of a word, regex_split and regex_capture cut codes and paths', 360, 530, { a: 'center', size: 15, c: C.muted }));
+  });
+  // step 2: Chinese, Japanese and Korean
+  fade(k(2, 0, .5), () => {
+    const rows = [['chinese', '我来到北京清华大学', ['清华大学', '大学'], 'words are found inside the sentence: both find it', C.c0], ['japanese', '寿司を食べました', ['食べる'], 'by the base form of the verb: 食べる finds it', C.c1], ['korean', '학교에서', ['학교'], 'without its particle: 학교 finds it', C.c2]];
+    rows.forEach(([name, text0, terms, note, c], r) => {
+      const y = 30 + r * 175;
+      fade(k(2, .4 + r * 2.2, 1.2 + r * 2.2), () => {
+        box(20, y, 680, 155, { fill: C.card, line: c, lw: 2.5, r: 14 });
+        text(name, 40, y + 26, { w: 700, size: 21, c });
+        text(text0, 40, y + 66, { size: 28, w: 600 });
+        terms.forEach((t, i) => fade(k(2, 1.2 + r * 2.2 + i * .3, 1.8 + r * 2.2 + i * .3), () => pill(t, 110 + i * 150, y + 108, { fill: c, size: 21 })));
+        text(note, 680, y + 138, { a: 'right', size: 15, c: C.muted });
+      });
+    });
+  });
+}
+
+// ==== 14. Search by key prefix ===================================================================
+const PREFIX_INDEXES = [
+  { name: 'shop', fields: ['title', 'cat', 'price'], priority: 0, c: 0 },
+  { name: 'cats', fields: ['cat'], priority: 0, c: 1 },
+  { name: 'stock', fields: ['cat', 'price'], priority: 1, c: 2 },
+];
+function drawPrefix(k) {
+  const step = [0, 1, 2, 3].reduce((a, i) => k(i, 0, .01) > 0 ? i : a, 0);
+  const stockIn = k(2, 4.5, 5.2);
+  const asks = ['search_prefix("item:", "…")', 'search_prefix("item:", "@title:red")', 'search_prefix("item:", "@cat:{hats}")', 'search_prefix("item:", "@color:{red}")'];
+  const winner = [null, 'shop', stockIn > .5 ? 'stock' : 'cats', null][step];
+  box(20, 20, 680, 50, { fill: C.text, r: 12 }); text(asks[step], 360, 46, { a: 'center', c: C.card, mono: true, size: 19, w: 600 });
+  PREFIX_INDEXES.forEach((ix, i) => {
+    const y = 100 + i * 120, here = ix.name !== 'stock' || step >= 2 || stockIn > 0;
+    const need = step === 1 ? ['title'] : step === 2 ? ['cat'] : step === 3 ? ['color'] : [];
+    const has = need.every(f => ix.fields.includes(f)), out = need.length && !has;
+    fade(ix.name === 'stock' ? (step >= 2 ? stockIn : 0) : 1, () => {
+      const win = winner === ix.name && k(step, 1.6, 2.4) > .5;
+      box(20, y, 680, 100, { fill: C.card, line: win ? C.ok : C.part[ix.c], lw: win ? 5 : 2.5, r: 14, soft: 1 });
+      fade(out && k(step, .6, 1.2) ? 1 - .65 * k(step, .6, 1.2) : 1, () => {
+        text(`index ${ix.name}`, 44, y + 28, { w: 700, size: 22, c: C.part[ix.c] });
+        text(`prefix "item:"${ix.priority ? '   priority ' + ix.priority : ''}`, 44, y + 58, { size: 16, c: C.muted, mono: true });
+        ix.fields.forEach((f, j) => pill(f, 330 + j * 110, y + 40, { fill: need.includes(f) ? C.ok : C.line, c: need.includes(f) ? C.on : C.text, size: 17 }));
+      });
+      fade(out ? k(step, .8, 1.4) : 0, () => pill(`no ${need[0]}`, 640, y + 40, { fill: C.bad, size: 16 }));
+      fade(win ? 1 : 0, () => pill('picked', 640, y + 40, { fill: C.ok, size: 17 }));
+    });
+  });
+  const notes = ['The call names a key prefix, not an index. Rations picks the index, and the result says which.', '', '', ''];
+  fade(k(step, 2.6, 3.4), () => text(['', 'only "shop" has the field title', stockIn > .5 ? 'stock has a priority, and that comes first' : 'both have cat; "cats" has fewer fields', 'no index has color: an error that names it'][step], 360, 470, { a: 'center', size: 17, c: C.muted }));
+  fade(step === 3 ? k(3, 3.6, 4.4) : 0, () => pill('an error, not an empty result', 360, 520, { fill: C.bad, size: 18 }));
+  void notes;
+}
+
+
+// ==== 15. Expiry =================================================================================
+function drawExpiry(k) {
+  const clock = 12 * k(1, .8, 6.5), step = [0, 1, 2, 3, 4].reduce((a, i) => k(i, 0, .01) > 0 ? i : a, 0);
+  const due = clock >= 10, gone = k(2, 2.2, 3), cleared = k(3, 1.6, 2.2);
+  fade(1 - k(4, 0, .4), () => {
+    call(['expire("item:1", 10)  ·  expire("item:2", 20)', 'ttl("item:1")', 'every 100 ms, and when a write touches the shard', 'hash_set("item:2", title)  ·  persist("item:3")', ''][step], 30);
+    const recs = [['item:1', 'shoes', 10, C.c0], ['item:2', 'hats', 20, C.c1], ['item:3', 'bags', null, C.c2]];
+    recs.forEach(([key, title, ttl, c], i) => {
+      const x = 20 + i * 230, y = 70, a = k(0, .3 + i * .5, 1 + i * .5);
+      const ghost = i === 0 && due && gone < 1, away = i === 0 && gone >= 1;
+      fade(a * (away ? 0 : 1) * (ghost ? .5 : 1), () => {
+        box(x, y, 210, 96, { fill: C.card, line: ghost ? C.bad : c, lw: 2.5, dash: ghost ? [7, 5] : [] });
+        text(key, x + 16, y + 26, { mono: true, size: 19, w: 700 }); text(title, x + 16, y + 56, { size: 17, c: C.muted });
+        const left = ttl == null ? null : ttl - clock, on = i === 1 && cleared > .5 ? null : left;
+        const label = (i === 2 || on === null) ? 'no expiry' : (step >= 1 ? `${Math.max(0, Math.ceil(on))} s left` : `${ttl} s`);
+        pill(label, x + 105, y + 80, { fill: on === null ? C.line : (on <= 0 ? C.bad : c), c: on === null ? C.muted : C.on, size: 14 });
+      });
+    });
+    fade(due && gone < 1 ? 1 : 0, () => text('past its time: still in memory, never shown', 20, 190, { size: 14, c: C.bad }));
+    // the clock
+    fade(k(1, 0, .5), () => {
+      line(40, 250, 680, 250, { lw: 3 });
+      [0, 10, 20].forEach(s => { line(40 + s * 21, 242, 40 + s * 21, 258); text(`${s} s`, 40 + s * 21, 274, { a: 'center', size: 14, c: C.muted }); });
+      g.beginPath(); g.arc(40 + clock * 21, 250, 9, 0, 7); g.fillStyle = C.accent; g.fill();
+    });
+    // what a read sees
+    fade(k(1, 0, .5), () => {
+      box(20, 310, 330, 120, { fill: C.card, line: C.accent, lw: 2.5, r: 14 });
+      text('search "*"  ·  count', 40, 336, { c: C.muted, size: 16 });
+      text(due ? 2 : 3, 40, 392, { size: 56, w: 700, c: due ? C.bad : C.text });
+      fade(due ? 1 : 0, () => text('item:1 is missing at once', 120, 392, { size: 16, c: C.bad }));
+    });
+    // the index: one row of bits
+    fade(k(2, 0, .5), () => {
+      box(370, 310, 330, 120, { fill: C.card, line: C.c0, lw: 2.5, r: 14 });
+      text('index: title shoes', 390, 336, { c: C.muted, size: 16 });
+      [0, 1, 2].forEach(i => bit(400 + i * 50, 360, i === 0 ? 1 - gone : 0, C.part[i], i, 40));
+    });
+    fade(k(2, 1.4, 2.2) * (1 - k(2, 4, 4.6)), () => pill('normal delete path', 535, 460, { fill: C.c0, size: 16 }));
+    fade(k(2, 3.4, 4.2) * (1 - k(3, 0, .3)), () => pill('index and memory are exact again', 360, 520, { fill: C.ok, size: 17 }));
+    fade(k(3, 2.4, 3), () => pill('hash_set with no TTL clears the old one: it will not expire', 360, 520, { fill: C.c1, size: 16 }));
+    fade(k(0, 3, 3.8) * (1 - k(1, 0, .4)), () => text('expire takes seconds from now, expire_at a time; both are kept as an absolute time', 360, 320, { a: 'center', size: 15, c: C.muted }));
+  });
+  // step 4: a replica goes by the master's clock
+  fade(k(4, 0, .5), () => {
+    box(30, 80, 250, 190, { fill: C.card, line: C.c0, lw: 3, r: 14 }); text('master', 155, 106, { a: 'center', w: 700, c: C.c0 });
+    box(440, 80, 250, 190, { fill: C.card, line: C.c1, lw: 3, r: 14 }); text('replica', 565, 106, { a: 'center', w: 700, c: C.c1 });
+    const rm = k(4, 4.4, 5);
+    box(60, 140, 190, 50, { fill: C.card, line: C.line, lw: 1.5 }); text('item:1  due', 80, 166, { mono: true, size: 17, w: 600 });
+    fade(1 - rm, () => { box(470, 140, 190, 50, { fill: C.card, line: C.line, lw: 1.5 }); text('item:1  due', 490, 166, { mono: true, size: 17, w: 600 }); });
+    for (let j = 0; j < 6; j++) send([280, 210], [440, 210], k.raw(4, .6 + j * .9, 1.6 + j * .9), { c: C.accent, label: 'clock', size: 14 });
+    fade(k(4, 3, 3.6) * (1 - rm), () => text('its own clock says due: reads never show it', 565, 230, { a: 'center', size: 14, c: C.muted }));
+    fade(rm, () => pill('removed: the master said so', 565, 230, { fill: C.ok, size: 15 }));
+    fade(k(4, 5.6, 6.2), () => text('about every 100 ms, also when nothing is written', 360, 340, { a: 'center', size: 16, c: C.muted }));
+  });
+}
+
+// ==== 16. Snapshots ==============================================================================
+function drawSnapshots(k) {
+  const step = [0, 1, 2, 3, 4].reduce((a, i) => k(i, 0, .01) > 0 ? i : a, 0);
+  // steps 0 and 1: a snapshot, one shard at a time
+  fade(1 - k(2, 0, .4), () => {
+    text('memory', 20, 30, { c: C.muted, w: 600 }); text('disk', 20, 330, { c: C.muted, w: 600 });
+    for (let i = 0; i < 4; i++) {
+      const x = 20 + 175 * i, a = 1.2 + i * 1.1, p = k(0, a, a + 1), done = k(0, a + .9, a + 1.1);
+      box(x, 50, 155, 120, { fill: C.bg, line: C.line, lw: 1.5, r: 14 }); text('shard ' + i, x + 77, 76, { a: 'center', w: 600, c: C.muted });
+      fade(pulse(p), () => box(x, 50, 155, 120, { line: C.accent, lw: 4, r: 14 }));
+      send([x + 77, 170], [x + 77, 390], p, { r: 9 });
+      box(x + 12, 370, 131, 90, { line: C.line, dash: [6, 5] });
+      fade(done, () => { box(x + 12, 370, 131, 90, { fill: C.accent }); text('shard ' + i, x + 77, 408, { a: 'center', c: C.on, w: 600 }); text('checksum', x + 77, 436, { a: 'center', c: C.on, size: 14 }); });
+    }
+    fade(k(0, .3, .9), () => text('the shard being saved is under its read lock: writes to it wait a moment, reads never do', 360, 220, { a: 'center', size: 15, c: C.muted }));
+    fade(k(1, .4, 1), () => { text('written under a temporary name, then renamed: a file is whole or not there', 360, 500, { a: 'center', size: 16, c: C.accent, w: 600 }); });
+    fade(k(1, 2.4, 3), () => text('format version and a checksum for each shard; the interval is 5 minutes by default', 360, 530, { a: 'center', size: 15, c: C.muted }));
+  });
+  // steps 2 to 4: the log, the snapshot mark and what is lost
+  fade(k(2, 0, .5), () => {
+    const X = n => 30 + (n - 1) * 40, LAST = 16, SNAP = 10;
+    const strip = (y, upto, label, o = {}) => {
+      text(label, 20, y - 24, { w: 700, size: 17, c: o.c ?? C.text });
+      for (let n = 1; n <= LAST; n++) {
+        const have = n <= upto, lost = o.lost && n > SNAP && n <= upto;
+        box(X(n), y, 34, 34, { r: 6, fill: have ? (lost ? C.bad : o.fill ?? C.accent) : C.line, soft: have ? 1 : .35 });
+        if (have) text(n, X(n) + 17, y + 18, { a: 'center', c: C.on, w: 700, size: 14 });
+      }
+    };
+    const writes = 10 + 4 * k(2, .6, 2.6), crash = k(2, 3, 3.6);
+    const snapMark = y => { line(X(SNAP) + 37, y - 10, X(SNAP) + 37, y + 44, { c: C.ok, lw: 4 }); pill('snapshot', X(SNAP) + 37, y - 22, { fill: C.ok, size: 14 }); };
+    // one pod
+    strip(110, step === 2 ? Math.floor(writes) : step === 3 ? 10 : 10, step === 2 ? 'the pod' : step === 3 ? 'the pod, restarted' : 'a pod that has the newest snapshot', { lost: step === 2 && crash > .5 });
+    snapMark(110);
+    fade(step === 2 ? crash : 0, () => { cross(X(16) + 70, 127, 20, C.bad); pill('crash: 11 to 14 are gone from this pod', 360, 190, { fill: C.bad, size: 16 }); });
+    // the master, step 3: the restarted pod asks for what follows
+    fade(k(3, 0, .6) * (1 - k(4, 0, .3)), () => {
+      strip(330, LAST, 'the master', { fill: C.c0 });
+      for (let n = 11; n <= LAST; n++) send([X(n) + 17, 364], [X(n) + 17, 146], k(3, 3.4 + (n - 11) * .3, 4.4 + (n - 11) * .3), { c: C.c0, r: 7 });
+      fade(k(3, 0, .6), () => text('1. loads its newest valid snapshot (alive, but not ready)', 20, 205, { size: 15, c: C.muted }));
+      fade(k(3, 2, 2.6), () => text('2. asks only for what follows LSN 10', 20, 230, { size: 15, c: C.muted }));
+      fade(k(3, 6.8, 7.4), () => text('3. if its data is no prefix of the master\'s history: a full sync', 20, 430, { size: 15, c: C.muted }));
+    });
+    // step 4: every pod is gone, the volumes are not
+    fade(k(4, 0, .5), () => {
+      box(20, 250, 680, 300, { fill: C.card, r: 14 });
+      text('every pod of the partition was lost; the volumes were not', 360, 280, { a: 'center', w: 700, size: 18 });
+      [0, 1, 2].forEach(i => { box(50 + i * 220, 310, 190, 70, { fill: C.bg, line: C.line, dash: [6, 5] }); text(`pod ${i}: snapshot to LSN ${[10, 10, 8][i]}`, 145 + i * 220, 345, { a: 'center', size: 14, c: C.muted }); });
+      const lead = k(4, 2, 3);
+      fade(lead, () => { box(50, 310, 190, 70, { line: C.ok, lw: 4 }); pill('leads', 145, 398, { fill: C.ok, size: 15 }); });
+      fade(k(4, 3.6, 4.4), () => pill('generation + 1, reason: restore', 360, 430, { fill: C.c1, size: 17 }));
+      fade(k(4, 5, 5.8), () => text('what came after the snapshot of the leader is lost: reload it from your own source', 360, 480, { a: 'center', size: 15, c: C.muted }));
+    });
+  });
+}
+
+// ==== 17. Log, acks and replicas =================================================================
+function drawReplication(k) {
+  const step = [0, 1, 2, 3, 4].reduce((a, i) => k(i, 0, .01) > 0 ? i : a, 0);
+  const X = n => 20 + (n - 1) * 44;
+  const entry = (n, y, c, a = 1) => fade(a, () => { box(X(n), y, 38, 38, { r: 6, fill: c }); text(n, X(n) + 19, y + 20, { a: 'center', c: C.on, w: 700, size: 15 }); });
+  // step 0: every change is an entry, replicas replay them in order
+  fade(1 - k(1, 0, .4), () => {
+    box(20, 60, 680, 130, { fill: C.card, line: C.c0, lw: 3, r: 14 }); text('master: the log', 40, 84, { w: 700, c: C.c0 });
+    for (let n = 1; n <= 8; n++) entry(n, 112, C.c0, k(0, .6 + n * .5, 1.2 + n * .5));
+    box(20, 260, 680, 120, { fill: C.card, line: C.c1, lw: 3, r: 14 }); text('replica', 40, 284, { w: 700, c: C.c1 });
+    for (let n = 1; n <= 8; n++) { entry(n, 312, C.c1, k(0, 1.6 + n * .5, 2.2 + n * .5)); send([X(n) + 19, 150], [X(n) + 19, 312], k(0, 1.2 + n * .5, 1.8 + n * .5), { c: C.c1, r: 6 }); }
+    text('every change gets the next number, its LSN, and the replica applies them in that order', 360, 430, { a: 'center', size: 16, c: C.muted });
+  });
+  // step 1: acks
+  fade(k(1, 0, .5) * (1 - k(2, 0, .4)), () => {
+    const T = .92 * k(1, .5, 9.5), x = t => 140 + t * 440;
+    text('client', 30, 44, { c: C.muted, size: 14 }); text('master got it', x(.25), 44, { a: 'center', c: C.muted, size: 14 }); text('master applied', x(.55), 44, { a: 'center', c: C.muted, size: 14 }); text('replicas applied', x(.85), 44, { a: 'center', c: C.muted, size: 14 });
+    [['NONE', .25, C.bad, 'no errors are reported'], ['LEADER', .55, C.c1, 'may lose the last milliseconds'], ['ALL', .85, C.ok, 'loses nothing that was acknowledged']].forEach(([name, at, c, note], i) => {
+      const y = 90 + i * 130;
+      box(20, y, 680, 100, { fill: C.card, line: c, lw: 2.5, r: 14 });
+      text(name, 36, y + 28, { w: 700, size: 22, c, mono: true });
+      line(140, y + 60, 580, y + 60, { lw: 3 });
+      [.25, .55, .85].forEach(t => { g.beginPath(); g.arc(x(t), y + 60, 6, 0, 7); g.fillStyle = C.line; g.fill(); });
+      g.beginPath(); g.arc(x(T), y + 60, 8, 0, 7); g.fillStyle = C.accent; g.fill();
+      fade(T >= at ? 1 : 0, () => { pill('answer', x(at), y + 22, { fill: c, size: 14 }); });
+      text(note, 36, y + 84, { size: 14, c: C.muted });
+    });
+  });
+  // step 2: a replica that is behind reads on
+  fade(k(2, 0, .5) * (1 - k(3, 0, .4)), () => {
+    box(20, 60, 680, 130, { fill: C.card, line: C.c0, lw: 3, r: 14 }); text('master: the log', 40, 84, { w: 700, c: C.c0 });
+    for (let n = 1; n <= 12; n++) entry(n, 112, C.c0);
+    box(20, 260, 680, 120, { fill: C.card, line: C.c1, lw: 3, r: 14 }); text('replica: applied up to', 40, 284, { w: 700, c: C.c1 });
+    const upto = 6 + Math.floor(6 * k(2, 3, 7));
+    for (let n = 1; n <= upto; n++) entry(n, 312, C.c1);
+    for (let n = 7; n <= 12; n++) send([X(n) + 19, 150], [X(n) + 19, 312], k(2, 2.4 + (n - 7) * .7, 3.6 + (n - 7) * .7), { c: C.c1, r: 6 });
+    fade(k(2, 0, .8), () => pill('it was away: it asks for what follows LSN 6', 360, 440, { fill: C.c1, size: 17 }));
+  });
+  // step 3: too far behind: a full sync
+  fade(k(3, 0, .5) * (1 - k(4, 0, .4)), () => {
+    box(20, 60, 680, 130, { fill: C.card, line: C.c0, lw: 3, r: 14 }); text('master: the log keeps the newest entries that fit its buffer', 40, 84, { w: 700, c: C.c0, size: 16 });
+    for (let n = 1; n <= 16; n++) entry(n, 112, C.c0, n < 7 ? .15 : 1);
+    box(20, 260, 680, 130, { fill: C.card, line: C.bad, lw: 3, r: 14 }); text('a replica that stopped at 3', 40, 284, { w: 700, c: C.bad });
+    for (let n = 1; n <= 3; n++) entry(n, 312, C.line);
+    fade(k(3, 1.5, 2.2), () => pill('LSN 4 is no longer in the log', 360, 220, { fill: C.bad, size: 16 }));
+    fade(k(3, 3, 3.6), () => text('full sync', 360, 360, { a: 'center', w: 700, size: 18 }));
+    for (let i = 0; i < 4; i++) { const a = 3.6 + i * 1.1, p = k(3, a, a + 1); send([100 + i * 160, 190], [100 + i * 160, 330], p, { c: C.accent, r: 10 }); fade(k(3, a + .9, a + 1.1), () => { box(60 + i * 160, 315, 90, 50, { fill: C.accent }); text('shard ' + i, 105 + i * 160, 340, { a: 'center', c: C.on, w: 600, size: 15 }); }); }
+    fade(k(3, 8, 8.8), () => text('one shard at a time, with the entries logged meanwhile; until it is done the replica serves nothing', 360, 430, { a: 'center', size: 15, c: C.muted }));
+  });
+  // step 4: who is in sync
+  fade(k(4, 0, .5), () => {
+    box(250, 40, 220, 80, { fill: C.card, line: C.c0, lw: 3, r: 14 }); text('master', 360, 80, { a: 'center', w: 700, c: C.c0 });
+    [['replica 1', 'close behind, has every ALL entry', C.ok, 50], ['replica 2', 'behind or silent', C.bad, 400]].forEach(([n, note, c, x], i) => {
+      const a = k(4, .5 + i * 1.2, 1.4 + i * 1.2);
+      fade(a, () => {
+        box(x, 250, 270, 100, { fill: C.card, line: c, lw: 3, r: 14 }); text(n, x + 135, 280, { a: 'center', w: 700, c }); text(note, x + 135, 318, { a: 'center', size: 13, c: C.muted });
+        line(x + 135, 250, 360, 120, { c, lw: 3, dash: i ? [6, 6] : [] });
+      });
+    });
+    fade(k(4, 3, 3.8), () => pill('may become master', 185, 390, { fill: C.ok, size: 16 }));
+    fade(k(4, 3.8, 4.6), () => pill('may not lead, and ALL does not wait for it', 535, 390, { fill: C.bad, size: 15 }));
+    fade(k(4, 5.4, 6.2), () => text('so a failover with ALL writes loses nothing that was acknowledged', 360, 470, { a: 'center', size: 16, c: C.muted }));
+  });
+}
+
+// ==== 18. Memory guard and limits ================================================================
+function drawGuard(k) {
+  const step = [0, 1, 2, 3].reduce((a, i) => k(i, 0, .01) > 0 ? i : a, 0);
+  const BX = 60, BW = 600, px = p => BX + BW * p / 40;
+  // the fill of the pod's memory, in percent of its limit
+  let fill = 4 + 21 * k(0, .8, 5.5);                       // grows to the guard
+  if (step >= 1) fill = 25;
+  if (step >= 2) fill = 25 - 8 * k(2, 1.2, 5) ;             // deletes and expiry free memory
+  fade(1 - k(3, 0, .4), () => {
+    text('memory in use, as a share of the pod\'s limit', 60, 50, { c: C.muted, size: 17 }); text('40%', 660, 50, { a: 'right', c: C.muted, size: 15 });
+    box(BX, 70, BW, 56, { r: 10, fill: C.line, soft: .5 });
+    const over = fill >= 25;
+    box(BX, 70, BW * fill / 40, 56, { r: 10, fill: over ? C.bad : fill >= 17.5 ? C.c1 : C.accent });
+    [[17.5, 'warning', C.c1], [20, '', C.muted], [25, 'guard', C.bad]].forEach(([p, n, c]) => { if (!n) return; line(px(p), 62, px(p), 134, { c, lw: 4 }); text(n, px(p), 152, { a: 'center', w: 700, c, size: 17 }); text(p + '%', px(p), 174, { a: 'center', c: C.muted, size: 14 }); });
+    text(Math.round(fill * 10) / 10 + '% in use', 360, 215, { a: 'center', w: 700, size: 24, c: fill >= 25 ? C.bad : C.text });
+    // step 0
+    fade(k(0, 3.4, 4) * (1 - k(1, 0, .3)), () => pill('warning: 70% of what the guard allows. In the log, and as a metric', 360, 270, { fill: C.c1, size: 16 }));
+    // step 1: refusals
+    const calls = ['write', 'delete', 'read', 'expire'];
+    calls.forEach((c, i) => {
+      const a = 1.2 + i * 1.4, p = k(1, a, a + 1), bad = i === 0;
+      fade(step === 1 ? 1 : 0, () => {
+        route([[60, 300 + i * 56], [px(25), 300 + i * 56], bad ? [px(25), 300 + i * 56] : [660, 300 + i * 56]], p, { c: bad ? C.bad : C.ok, label: c, size: 15 });
+        if (bad && p > .98) cross(px(25), 300 + i * 56, 14, C.bad);
+      });
+    });
+    fade(step === 1 ? 1 : 0, () => { box(px(25) - 20, 270, 40, 4 * 56 - 8, { r: 8, fill: C.bad, soft: .25, line: C.bad }); text('guard', px(25), 262, { a: 'center', size: 14, c: C.bad, w: 700 }); });
+    fade(k(1, 1.4, 2.2) * (step === 1 ? 1 : 0), () => pill('RESOURCE_EXHAUSTED: a write that adds data is refused, nothing changes', 360, 530, { fill: C.bad, size: 15 }));
+    fade(k(1, 6.5, 7.2) * (step === 1 ? 1 : 0), () => text('reads, deletes, expiry changes and aliases always work', 360, 500, { a: 'center', size: 16, c: C.ok, w: 600 }));
+    // step 2: it frees itself
+    fade(k(2, 0, .5), () => {
+      const open = fill <= 20;
+      pill(open ? 'takes data again: 5 points below the guard' : 'deletes and expired records free memory by themselves', 360, 290, { fill: open ? C.ok : C.text, c: open ? C.on : C.card, size: 16 });
+      text('one shard at a time, without a restart, and reads go on', 360, 330, { a: 'center', size: 15, c: C.muted });
+    });
+  });
+  // step 3: limits on calls and replies
+  fade(k(3, 0, .5), () => {
+    [['maxCalls', 'a pod refuses client calls above the limit before it does anything. Calls between pods, health checks and ClusterStatus are never refused.', C.c0],
+     ['maxReplyBytes', 'a search or a key listing over 64 MiB fails, and says how to read it in parts. The pods stop before they have built it.', C.c1],
+     ['maxCursorBytes', 'the rows that open cursors keep in a pod are limited. A new cursor that does not fit is refused, and the open ones go on.', C.c2]].forEach(([n, d, c], i) => {
+      const a = k(3, .4 + i * 2, 1.2 + i * 2), y = 40 + i * 170;
+      fade(a, () => { box(20, y, 680, 150, { fill: C.card, line: c, lw: 3, r: 14 }); text(n, 40, y + 34, { mono: true, size: 22, w: 700, c }); const words = d.split(' '); let l = '', ly = y + 66; words.forEach(w => { if ((l + ' ' + w).length > 70) { text(l, 40, ly, { size: 16 }); l = w; ly += 24; } else l = (l + ' ' + w).trim(); }); text(l, 40, ly, { size: 16 }); });
+    });
+  });
+}
+
+// ==== 19. Connecting from an app =================================================================
+function drawClients(k) {
+  const step = [0, 1, 2].reduce((a, i) => k(i, 0, .01) > 0 ? i : a, 0);
+  const pods = [[430, 70], [430, 210], [430, 350]];
+  box(20, 190, 150, 90, { fill: C.card, line: C.accent, lw: 3, r: 14 }); text('your app', 95, 226, { a: 'center', w: 700, c: C.accent }); text('a client', 95, 252, { a: 'center', size: 14, c: C.muted });
+  pods.forEach(([x, y], i) => { box(x, y, 200, 110, { fill: C.card, line: C.part[i], lw: 2.5, r: 14 }); text(`pod ${i}`, x + 100, y + 30, { a: 'center', w: 700, c: C.part[i] }); text(['partition 0 master', 'partition 1 master', 'partition 2 master'][i], x + 100, y + 60, { a: 'center', size: 13, c: C.muted }); });
+  box(210, 150, 160, 40, { fill: C.bg, line: C.line, r: 8 }); text('rations-headless', 290, 171, { a: 'center', size: 13, mono: true, c: C.muted });
+  // step 0: one DNS name, calls spread over the ready pods
+  fade(k(0, 0, .5) * (1 - k(1, 0, .3)), () => {
+    for (let j = 0; j < 6; j++) { const i = j % 3; send([170, 235], [430, pods[i][1] + 55], k(0, 1 + j * .8, 2 + j * .8), { c: C.part[i], r: 9 }); }
+    fade(k(0, 6, 6.8), () => text('every call goes to the next pod: the client needs no map of the cluster', 360, 490, { a: 'center', size: 16, c: C.muted }));
+  });
+  // step 1: a pod forwards a write to the master and gathers a search from every partition
+  fade(k(1, 0, .5) * (1 - k(2, 0, .3)), () => {
+    send([170, 235], [430, pods[0][1] + 55], k(1, .6, 1.6), { c: C.c0, label: 'hash_set', size: 14 });
+    route([[530, pods[0][1] + 110], [530, 190], [530, pods[2][1]]], k.raw(1, 1.8, 3), { c: C.c2, label: 'forward', size: 13 });
+    fade(pulse(k(1, 3, 4.4)), () => box(425, pods[2][1] - 5, 210, 120, { line: C.c2, lw: 5, r: 14 }));
+    fade(k(1, 3.4, 4), () => pill('the key belongs to partition 2', 530, 480, { fill: C.c2, size: 15 }));
+    send([170, 235], [430, pods[1][1] + 55], k(1, 5, 5.8), { c: C.text, label: 'search', size: 14 });
+    for (const i of [0, 2]) send([430, pods[1][1] + 30 + (i ? 50 : 0)], [pods[i][0] + 100, pods[i][1] + (i ? 0 : 110)], k(1, 6, 7), { c: C.text, r: 7 });
+    fade(k(1, 7.4, 8.2), () => text('a search is gathered from every partition and merged', 360, 535, { a: 'center', size: 15, c: C.muted }));
+  });
+  // step 2: retries
+  fade(k(2, 0, .5), () => {
+    send([170, 235], [430, pods[1][1] + 55], k(2, .5, 1.3), { c: C.c1, label: 'hash_set', size: 14 });
+    fade(k(2, 1.3, 1.8) * (1 - k(2, 2.8, 3.2)), () => { cross(430, pods[1][1] + 55, 18, C.bad); text('UNAVAILABLE', 530, 196, { a: 'center', c: C.bad, size: 14, w: 700 }); });
+    send([170, 235], [430, pods[2][1] + 55], k(2, 2.6, 3.4), { c: C.c1, label: 'again', size: 14 });
+    fade(k(2, 3.6, 4.2), () => pill('same result when done twice: sent again on another pod (up to 4 tries)', 360, 495, { fill: C.ok, size: 15 }));
+    send([170, 250], [430, pods[0][1] + 55], k(2, 5.4, 6.2), { c: C.bad, label: 'increment', size: 13 });
+    fade(k(2, 6.2, 6.7) * (1 - k(2, 7.4, 7.8)), () => cross(430, pods[0][1] + 55, 18, C.bad));
+    fade(k(2, 7, 7.8), () => pill('it would count twice: never sent again once it may have started', 360, 540, { fill: C.bad, size: 15 }));
+  });
+}
+
+// ==== The script: what is said while each picture moves ==========================================
+const CHAPTERS = [
+  { id: 'storing', name: 'Storing data', draw: drawStoring, steps: [
+    [5, 'You write a record', 'A record is a key and named fields. An index says which fields can be searched: here title, brand and price.'],
+    [6, 'The key picks a shard', 'Inside one process the data is cut into shards, two per CPU core by default. A hash of the key picks the shard, so writes to different shards never wait for each other.'],
+    [6, 'The shard splits it into values', 'The record gets a small number, here 0. Each field has a sorted dictionary of values, and every value keeps the set of record numbers that hold it.'],
+    [7.5, 'Equal values are stored once', 'More records arrive. "shoes" and "nike" are already there, so only the new record number is added to their sets.'],
+    [8, 'An update leaves nothing behind', 'The price changes from 30 to 25. The new value is added, the old one is released, and a value that nobody holds is freed in the same write. No cleanup job is needed.'],
+    [7.5, 'Snapshots help recovery', 'Data lives in memory. With a snapshot folder set, all shards are saved to a file every 5 minutes by default, one shard at a time. After a crash, what was written since the last file is lost, unless a replica in the cluster has it.'],
+  ] },
+  { id: 'hashes', name: 'Hashes and keys', draw: drawHashes, steps: [
+    [6.5, 'A hash is a key with named fields', 'hash_set writes the fields you name. A write to an indexed hash updates its indexes before it returns, and if it fails nothing has changed.'],
+    [6, 'A second write merges', 'Fields you name are replaced or added, the others stay. Values may be any bytes, field names must be valid UTF-8.'],
+    [8, 'Counters and "only if absent"', 'hash_increment adds to a number in one step. hash_set_if_absent writes a field only if it is not there yet.'],
+    [7.5, 'Many hashes in one call', 'hash_set_many writes many hashes at once. An entry that hash_set would refuse is left out and reported; the others are written. The call is not atomic as a whole.'],
+    [7, 'No field left, no hash', 'hash_remove takes fields away. When the last one goes, the hash is deleted, and so is its place in every index. delete removes a whole key.'],
+    [7, 'Keys by a pattern', 'list_keys takes a glob and answers with the whole set at once. There is no cursor over keys, so a narrower pattern reads a big set in parts.'],
+  ] },
+  { id: 'indexes', name: 'Indexes and fields', draw: drawIndexes, steps: [
+    [6, 'An index picks hashes by key prefix', 'create_index names a prefix. Every hash whose key starts with it is indexed in the same write, and old ones are indexed when the index is created. Other keys stay plain.'],
+    [8, 'The field type says how a value is held', 'A text field is held by its words, a tag field by whole values, a numeric field in order. That is what makes words, tags and ranges fast.'],
+    [7, 'A filter keeps some hashes out', 'An index can have a filter. A hash that fails it stays a plain hash, and joins the index in the write in which it starts to pass.'],
+    [7.5, 'Indexes may share hashes', 'Two indexes may have the same prefix. Each holds its own copy of a hash. An alias is a second name for an index, and can be moved.'],
+    [7, 'alter_index adds fields', 'New fields are indexed over the hashes already there. The index is rebuilt in the background, and needs memory for a second copy until it is done.'],
+    [5, 'drop_index leaves the hashes', 'The hashes stay and become plain hashes. With delete_docs they are deleted as well.'],
+  ] },
+  { id: 'searching', name: 'Searching', draw: drawSearching, steps: [
+    [6, 'You ask a question', 'The query text becomes conditions: a word in the title and a price range. Both must be true. The result is sorted by price and cut to the first 3.'],
+    [5.5, 'All shards work at once', 'No single shard knows the whole answer, so the query runs on every shard in parallel. Let us look inside one of them.'],
+    [7.5, 'Values become sets of records', 'The word "shoes" already has its set. For the price, the sets of all values from 10 to 40 are joined into one.'],
+    [5.5, 'AND keeps what is in both', 'The two sets are compressed bitmaps, so combining them is very fast. No record is opened to check it.'],
+    [7, 'Sorting stops early', 'The price dictionary is already in order. The shard walks it from the lowest price, takes the matches, and stops after 3. The prices after that are never visited.'],
+    [7, 'The shards\' answers are merged', 'Each shard hands over its own best matches in order. The merge takes the lowest ones from the four lists.'],
+  ] },
+  { id: 'queries', name: 'The query language', draw: drawQueries, steps: [
+    [4.5, 'A word', 'A bare word looks in the text fields, in any case, with stems. Here three titles have "shoes".'],
+    [4.5, 'A tag', '@cat:{sale|new} matches records that have one of the values. Tags are whole values, not words.'],
+    [4.5, 'A number range', '@price:[10 40] matches the numbers from 10 to 40. A round bracket "(" leaves a bound out, and -inf and +inf are open ends.'],
+    [8, 'AND, OR, NOT', 'A space is AND, | is OR, a minus takes records away, and parentheses group. Each part gives a set of records, and the sets are combined.'],
+    [8, 'Fuzzy, prefix, phrase', '%hatt% finds words one to three edits away, lac* a prefix, and "red shoes" two words next to each other. Each of these has its own set.'],
+    [8, 'Should parts', '~sale raises the score of the records that match it, and never changes which records are found.'],
+  ] },
+  { id: 'words', name: 'Words and ranking', draw: drawWords, steps: [
+    [6, 'A text is cut into words', 'The title of a record is a text. The analyzer cuts it at the word borders and writes every word in lower case. The default analyzer is english.'],
+    [7, 'Stopwords go, stems are added', 'Words such as "the" and "are" say little, so they are dropped. Of every other word the stem is stored too: "running" is also "run". A word under 4 bytes, like "red", has no stem.'],
+    [6, 'Each term has its records', 'As with any value, a term keeps the set of the records that hold it. The sets are the same compressed bitmaps that a search combines.'],
+    [7.5, 'A query goes through the same analyzer', 'The word you search for is cut, lowered and stemmed in the same way. "Runs" becomes "run", so it finds "running".'],
+    [8, 'BM25 ranks the matches', 'A record scores for each query word it holds, so record 0, with both, comes first. A word in a shorter field counts more (3 before 1), and so does a rarer word. The statistics are those of the whole collection, so the shard count changes no score.'],
+    [6, 'Highlight marks what was found', 'A search can mark the words of each record that the query found. A word that matched by its stem is marked too: "runs" marks "running".'],
+  ] },
+  { id: 'analyzers', name: 'Analyzers', draw: drawAnalyzers, steps: [
+    [8, 'The analyzer decides what a value is found by', 'english cuts words, lower-cases them and adds stems. standard is the same without stems. keyword keeps the whole value as one term, with its case. Sixteen other languages have their own stopwords and stems.'],
+    [10, 'You can build your own', 'A custom analyzer is a tokenizer (standard, keyword, ngram, edge_ngram, regex_split, regex_capture) and filters (lowercase, english_stopwords, english_stem) that run in the order listed.'],
+    [9, 'Chinese, Japanese and Korean', 'These texts have no spaces, so the analyzers cut them with a dictionary. Japanese is found by its base form, Korean without particles and endings. Each needs its Cargo feature, and Japanese and Korean need a dictionary folder.'],
+  ] },
+  { id: 'synonyms', name: 'Synonyms and languages', draw: drawSynonyms, steps: [
+    [7, 'A group of words that find each other', 'set_synonym_group names a group. A search for "car" also finds "auto", ranked and highlighted as (car|auto) would be.'],
+    [8, 'Only plain words are widened', 'What is quoted, a pattern (car*), a fuzzy word, a tag, or a search with verbatim, matches exactly what was typed.'],
+    [12, 'One field in several languages', 'A text field can have a version for each language, each with its analyzer. A hash holds them as description.en and description.es. A query can name its language, or look in all.'],
+  ] },
+  { id: 'paging', name: 'Pages and cursors', draw: drawPaging, steps: [
+    [7, 'limit(offset, count) jumps to a page', 'It reaches any page. A deep page is slow, because every shard and partition supplies offset + count rows.'],
+    [7, 'A write shifts the rows', 'A row written meanwhile moves the rows below it, so one row can come twice or be skipped.'],
+    [7, 'A page token goes on after a key', 'Ask for a page token and read on from it. A write before the mark shifts nothing. It is not a frozen view: a row whose own sort value changes can still come twice.'],
+    [9, 'A cursor hands out an aggregation', 'aggregate_cursor makes the rows once and hands them out in batches. The cursor lives on the pod that opened it, is freed when idle, and ends with a short batch.'],
+  ] },
+  { id: 'prefix', name: 'Search by key prefix', draw: drawPrefix, steps: [
+    [4.5, 'Name a prefix, not an index', 'search_prefix, aggregate_prefix and aggregate_prefix_cursor take a key prefix. Only an index with exactly that prefix, no filter, and every field the query names can answer.'],
+    [7, 'Only one index has the field', 'Of the indexes that can answer, the one with the highest priority does. Here only "shop" has title.'],
+    [8.5, 'Priority, then fewest fields', 'Both "shop" and "cats" have cat, and "cats" has fewer fields. Once "stock" with priority 1 is added, it wins, whatever the number of fields.'],
+    [8, 'No index can answer: an error', 'If no index has every field, the call fails and names the missing field, so a search never silently reads the wrong data.'],
+  ] },
+  { id: 'suggest', name: 'Suggestions', draw: drawSuggest, steps: [
+    [5.5, 'A dictionary of strings with scores', 'suggest_add puts strings with a score into a dictionary, which is made for typing "as you type". In a cluster the dictionary is one key.'],
+    [7, 'A prefix finds strings, best score first', 'suggest_get takes what has been typed so far and answers with the strings that start with it, the highest score first.'],
+    [8, 'Fuzzy allows one edit', 'With fuzzy, a prefix that is one edit away also finds the string: "shi" finds "shop" and "shoes", where it finds only "ship" without it.'],
+    [7, 'Scores change and strings go', 'suggest_add with incr adds to the score of a string that is there. suggest_delete removes one and says whether it was there, and suggest_len counts them.'],
+  ] },
+  { id: 'aggregating', name: 'Aggregating', draw: drawAggregating, steps: [
+    [5, 'An aggregation is a pipeline', 'Steps run one after the other over the records that the query finds. Here: group by category, count and average the price, sort by the count, keep two rows.'],
+    [7, 'Each shard groups its own records', 'A shard does not send its records on. It keeps one small row for each group: the count and the sum of the prices, which is all that is needed to combine it later.'],
+    [9, 'The groups are merged exactly', 'Counts and sums of the same group add up. An average is the whole sum over the whole count, so it is exact: 90 ÷ 3 = 30, where the mean of the two shard averages would be wrong. The same merge joins the partitions of a cluster.'],
+    [7, 'Then the rows are sorted and cut', 'The next steps work on the merged rows, which are few. Sorting by the count puts "shoes" first, and the limit drops the last row.'],
+    [6, 'The answer is a few rows', 'The app gets one row for each group. A large answer can be read in batches through a cursor, which lives on the pod that opened it.'],
+  ] },
+  { id: 'expiry', name: 'Expiry', draw: drawExpiry, steps: [
+    [6, 'A key can have a time to live', 'expire gives a key a number of seconds, expire_at a point in time. ttl tells what is left, and persist takes the expiry away. It is kept as an absolute time.'],
+    [9, 'Past its time, it is gone for every read', 'A record past its expiry is missing for every read, count and aggregation at once, even before it has been removed from memory.'],
+    [7, 'Removal uses the normal delete path', 'Every 100 ms, and when a write touches the shard, due records are deleted as any record is. The index stays exact: no stale entry is left.'],
+    [7, 'A plain write clears the expiry', 'A write that sets no TTL clears the old one. An expired hash leaves its indexes, and a TTL of 0 expires at once. The server counts in whole seconds.'],
+    [8, 'Replicas go by the master\'s clock', 'The master sends its clock along the log about every 100 ms. A replica removes a due record only once that clock says so and it has applied everything before it, so a change of the expiry never comes too late.'],
+  ] },
+  { id: 'snapshots', name: 'Snapshots', draw: drawSnapshots, steps: [
+    [6.5, 'A snapshot saves one shard at a time', 'The data lives in memory. With a snapshot folder, all shards are saved to a file every 5 minutes by default, on demand and at a clean shutdown. A shard is read under its lock, so reads never stop.'],
+    [5, 'A file is whole or not there', 'The file has a format version and a checksum for each shard, is written under a temporary name and then renamed, and keeps expiry as absolute times.'],
+    [6, 'A crash loses what came after', 'Snapshots are for recovery, not durability. What was written after the last snapshot is gone from that pod, unless a replica has it.'],
+    [8, 'A restart loads, then catches up', 'The pod loads its newest valid snapshot, which says which history it holds and how far it reaches, and asks the master only for what follows. If its data is not a prefix of the master\'s history, it does a full sync.'],
+    [7, 'If every pod is lost, the volumes are not', 'The first pod that restarted from a snapshot leads with its data, the generation rises with the reason "restore", and the others follow it. Writes after that snapshot are lost.'],
+  ] },
+  { id: 'cluster', name: 'The cluster', draw: drawCluster, steps: [
+    [7, 'Partitions split, replicas copy', 'On Kubernetes, partitions divide the keys between groups of pods. In each group one pod is the master and the others are full copies. Inside every pod the data is cut into shards again.'],
+    [7.5, 'A slot decides the partition', 'A checksum of the key gives one of 5040 slots, and the slot table says which partition owns it. All pods share this table.'],
+    [7, 'Writes go to the master', 'Your app can call any pod, which passes the write on to the right master. By default the master answers once it has applied the write, and its log carries it to the replicas. You can also ask to wait for every in-sync replica.'],
+    [7, 'A search asks every partition', 'The pod you call sends the search to each partition, merges the parts and answers. Masters answer by default. Replicas help only if the call allows it.'],
+    [10, 'If a master dies, a replica takes over', 'Writes to this partition fail until the lease runs out, about 10 seconds. Then an in-sync replica becomes master. The generation number rises, so apps know that recent writes may be missing. The old pod comes back as a replica.'],
+  ] },
+  { id: 'replication', name: 'Log and replicas', draw: drawReplication, steps: [
+    [6.5, 'Every change is a log entry', 'The master numbers each change with an LSN and keeps the newest entries in a buffer. A replica applies them in that order, so it ends up with the same records and expiries.'],
+    [10, 'acks: when does the call return?', 'NONE returns when the master has the request and reports no errors. LEADER returns when the master has applied it. ALL returns when the master and every in-sync replica have.'],
+    [8, 'A replica that is behind reads on', 'A replica that was away streams from its last LSN, as long as the master still has those entries and holds the same history.'],
+    [10, 'Too far behind: a full sync', 'If the log no longer reaches back, or the history differs, the master sends a snapshot shard by shard, and the entries logged meanwhile. The replica serves nothing until it is done.'],
+    [7, 'Only an in-sync replica may lead', 'A replica is in sync when it is close enough behind, has reported, and has every entry acknowledged with ALL. Only such a replica may take over, which is why ALL loses nothing on a failover.'],
+  ] },
+  { id: 'scaling', name: 'Scaling', draw: drawScaling, steps: [
+    [6, 'More replicas: more copies', 'Raising replicas adds pods that copy their partition. That gives more safety, and more search capacity for calls that allow replicas. It adds no room for data.'],
+    [7, 'A partition fills up', 'Each bar is a pod\'s memory limit. At the mark (at most 25% by default) the partition refuses new data, because a pod needs the rest to restart and load its data again.'],
+    [5, 'More partitions: more room', 'You raise partitions in Helm. The pods of a new partition start, own no slots yet, and no running pod is restarted.'],
+    [7.5, 'The fullest partition is copied in half', 'The cluster picks the fullest partition and copies about half of its data to the new one. The old owner keeps answering, but it still refuses new data until enough has moved.'],
+    [6, 'The slots change owner', 'Writes to the moving keys wait for at most 2 seconds while the slot table is replaced. Then they go to the new partition. Reads never stop, and apps change nothing.'],
+    [6, 'The old copies are deleted', 'The old partition deletes what it gave away in small steps, so both are about half as full. You add a partition by hand, or turn on autoGrow and the cluster does it by itself. Partitions are never removed.'],
+  ] },
+  { id: 'guard', name: 'Memory guard and limits', draw: drawGuard, steps: [
+    [6.5, 'A warning before the partition is full', 'Memory in use grows. At 70% of what the guard allows the master says so in its log and as a metric, so there is time to add a partition.'],
+    [9, 'A full partition refuses new data', 'Above the guard (25% of the memory limit by default) writes that add data fail with RESOURCE_EXHAUSTED and change nothing. Reads, deletes and expiry changes work, and a replica still applies its master\'s log.'],
+    [7, 'It frees memory by itself', 'Every pod frees the memory of deleted and expired records, one shard at a time, with no setting. It takes data again 5 points below the guard, without a restart.'],
+    [8, 'Limits for calls and replies', 'maxCalls, maxReplyBytes and maxCursorBytes keep one client or one big answer from taking the pod. Each can be turned off with 0.'],
+  ] },
+  { id: 'clients', name: 'Connecting an app', draw: drawClients, steps: [
+    [8, 'One name for every ready pod', 'The client gets the headless Service name and keeps a connection to each pod it finds. Each call goes to the next pod, and the names are resolved again every 30 seconds.'],
+    [9, 'Any pod answers any call', 'A pod sends a key to the master of its partition. A search or an aggregation is gathered from every partition, merged, and answered. The app needs no map.'],
+    [9, 'Retries are safe, or not made', 'A call that fails with UNAVAILABLE is tried again on another pod, at most 4 times, when it gives the same result done twice. Counting calls such as hash_increment are never sent again once a pod may have started them.'],
+  ] },
+];
+for (const ch of CHAPTERS) {
+  let at = 0;
+  ch.steps = ch.steps.map(([dur, title, body]) => { const s = { at, dur, title, body }; at += dur; return s; });
+  ch.length = at;
+}
+const stepAt = (ch, t) => Math.max(0, ch.steps.findLastIndex(s => t >= s.at));
+
+// Draws chapter `ch` at `t` seconds. k(step, a, b) runs 0 to 1 between a and b seconds after the step began.
+function draw(ch, t) {
+  const raw = (i, a, b) => clamp((t - ch.steps[i].at - a) / (b - a)), k = (i, a, b) => ease(raw(i, a, b));
+  k.raw = raw;
+  g.save(); ch.draw(k); g.restore();
+}
+
+// ==== Player =====================================================================================
+const $ = id => document.getElementById(id);
+const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+let ch = CHAPTERS.find(c => '#' + c.id === location.hash) ?? CHAPTERS[0], t = 0, playing = false, last = 0, shown = -1;
+
+function paint() {
+  const scale = canvas.width / W;
+  g.setTransform(scale, 0, 0, scale, 0, 0); g.clearRect(0, 0, W, H);
+  draw(ch, t);
+  $('seek').value = 1000 * t / ch.length;
+  const i = stepAt(ch, t), s = ch.steps[i];
+  if (i !== shown) {
+    shown = i;
+    [...$('steps').querySelectorAll('button')].forEach((b, j) => j === i ? b.setAttribute('aria-current', 'step') : b.removeAttribute('aria-current'));
+    $('cap').replaceChildren(Object.assign(document.createElement('b'), { textContent: s.title }), s.body);
+    canvas.setAttribute('aria-label', `${ch.name}: ${s.title}. ${s.body}`);
+  }
+}
+function size() {
+  const w = Math.round(canvas.clientWidth * (devicePixelRatio || 1)), h = Math.round(w * H / W);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  paint();
+}
+function tick(now) {
+  if (!playing) return;
+  t = Math.min(ch.length, t + Math.min(.1, (now - last) / 1000)); last = now;
+  if (t >= ch.length) setPlaying(false); else requestAnimationFrame(tick);
+  paint();
+}
+function setPlaying(on) {
+  if (on && t >= ch.length) t = 0;
+  if (on && !playing) { last = performance.now(); requestAnimationFrame(tick); }
+  playing = on; $('play').textContent = on ? 'Pause' : t >= ch.length ? 'Replay' : 'Play';
+}
+// Someone who asked for less motion gets the finished picture of each step instead of the movement.
+function goTo(i) { const s = ch.steps[Math.max(0, Math.min(ch.steps.length - 1, i))]; t = playing || !still ? s.at : s.at + s.dur - .05; setPlaying(playing); paint(); }
+function open(next, play) {
+  ch = next; shown = -1; playing = false; t = 0;
+  history.replaceState(null, '', '#' + ch.id);
+  [...$('tabs').children].forEach((b, i) => b.setAttribute('aria-pressed', CHAPTERS[i] === ch));
+  $('steps').replaceChildren(...ch.steps.map((s, i) => {
+    const li = document.createElement('li'), b = document.createElement('button');
+    b.append(Object.assign(document.createElement('b'), { textContent: s.title }), s.body);
+    b.onclick = () => goTo(i); li.append(b); return li;
+  }));
+  if (play && !still) { setPlaying(true); paint(); } else { setPlaying(false); goTo(0); }
+}
+$('tabs').append(...CHAPTERS.map(c => Object.assign(document.createElement('button'), { textContent: c.name, onclick: () => open(c, true) })));
+$('play').onclick = () => { setPlaying(!playing); paint(); };
+$('prev').onclick = () => goTo(stepAt(ch, t) - 1);
+$('next').onclick = () => goTo(stepAt(ch, t) + 1);
+$('seek').oninput = e => { t = ch.length * e.target.value / 1000; setPlaying(playing); paint(); };
+addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.target.id === 'seek') return;
+  if (e.key === 'ArrowRight') goTo(stepAt(ch, t) + 1);
+  else if (e.key === 'ArrowLeft') goTo(stepAt(ch, t) - 1);
+  else if (e.key === ' ' && e.target.tagName !== 'BUTTON') { e.preventDefault(); $('play').click(); }
+});
+const recolour = () => { readColours(); paint(); };
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', recolour);
+new MutationObserver(recolour).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+readColours();
+open(ch, true);
+new ResizeObserver(size).observe(canvas);
+
+// ==== Filming (render-gifs.mjs) ==================================================================
+// One frame of a chapter with its caption under the picture, as a PNG data URL.
+window.film = {
+  chapters: CHAPTERS.map(c => ({ id: c.id, length: c.length })),
+  frame(id, at) {
+    const c = CHAPTERS.find(x => x.id === id), s = c.steps[stepAt(c, at)], out = document.createElement('canvas'), page = g;
+    out.width = W; out.height = H + CAPTION; g = out.getContext('2d');
+    g.fillStyle = C.card; g.fillRect(0, 0, W, H + CAPTION);
+    draw(c, at);
+    g.fillStyle = C.bg; g.fillRect(0, H, W, CAPTION);
+    box(0, H, W * at / c.length, 4, { r: 0, fill: C.accent });
+    text(s.title, 20, H + 26, { size: 20, w: 700, c: C.accent });
+    g.font = `400 16px ${SANS}`;
+    const lines = [''];
+    for (const word of s.body.split(' ')) {
+      const longer = (lines.at(-1) + ' ' + word).trim();
+      if (g.measureText(longer).width > W - 40) lines.push(word); else lines[lines.length - 1] = longer;
+    }
+    lines.forEach((l, i) => text(l, 20, H + 52 + i * 21, { size: 16 }));
+    g = page;
+    return out.toDataURL('image/png');
+  },
+};
+}
+</script>
+</body>
+</html>

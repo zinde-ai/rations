@@ -1,0 +1,60 @@
+# Alerts for the metrics that Rations pods send ("Metrics" in docs/OPERATIONS.md), as a rule file for
+# Prometheus (`rule_files`) or, with `groups` under `spec`, for a PrometheusRule of the Prometheus
+# Operator. `job` is "<namespace>/<release>". deploy/alerts/test.sh tests this file.
+groups:
+  - name: rations
+    rules:
+      # The level is set in the server (server.memoryWarnPercent in the Helm chart).
+      - alert: RationsPartitionNearlyFull
+        expr: max by (job, rations_partition) (rations_partition_nearly_full) == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Partition {{ $labels.rations_partition }} of {{ $labels.job }} is nearly full
+          description: >-
+            Partition {{ $labels.rations_partition }} of {{ $labels.job }} will soon refuse new data.
+            {{ if printf "max(rations_partition_cleaning{job=%q,rations_partition=%q}) == 1" $labels.job $labels.rations_partition | query -}}
+            Its memory is being freed at the moment: wait for that before you change anything.
+            {{- else -}}
+            Raise the Helm value `partitions`, unless a split is under way already.
+            {{- end }}
+            See "When a partition is full" in docs/OPERATIONS.md.
+
+      - alert: RationsWritesRefused
+        expr: sum by (job, rations_partition) (increase(rations_write_refusals_total[5m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: Partition {{ $labels.rations_partition }} of {{ $labels.job }} refuses new data
+          description: >-
+            Partition {{ $labels.rations_partition }} of {{ $labels.job }} is full and refused calls that
+            add data within the last 5 minutes. Reads and deletes still work.
+            See "When a partition is full" in docs/OPERATIONS.md.
+
+      # Three times the usual interval of the snapshots.
+      - alert: RationsSnapshotFailing
+        expr: sum by (job, instance, rations_partition) (increase(rations_snapshot_failures_total[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: Pod {{ $labels.instance }} of {{ $labels.job }} cannot write a snapshot
+          description: >-
+            A local snapshot of pod {{ $labels.instance }} of {{ $labels.job }}, partition
+            {{ $labels.rations_partition }}, failed within the last 15 minutes. The pod serves on, but a
+            restart goes back to its last good snapshot. See "Local snapshots" in docs/OPERATIONS.md.
+
+      # Every pod always sends this metric. The pods are no scrape targets, so there is no `up`.
+      - alert: RationsNoMetrics
+        expr: |
+          max by (job, rations_partition) (last_over_time(rations_partition_leader[1d]))
+            unless max by (job, rations_partition) (last_over_time(rations_partition_leader[5m]))
+        labels:
+          severity: warning
+        annotations:
+          summary: No metrics from partition {{ $labels.rations_partition }} of {{ $labels.job }}
+          description: >-
+            No pod of partition {{ $labels.rations_partition }} of {{ $labels.job }} has sent metrics for
+            5 minutes: its pods are down, or what they send does not arrive. This ends when a pod of the
+            partition sends again, or one day after the last metric, also if the partition was uninstalled:
+            silence it then. See "Metrics" in docs/OPERATIONS.md.

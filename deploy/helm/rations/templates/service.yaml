@@ -1,0 +1,49 @@
+{{- /* The client Service: any pod answers any request */}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "rations.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rations.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "rations.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: grpc
+      port: {{ int .Values.port }}
+      targetPort: grpc
+      appProtocol: kubernetes.io/h2c
+---
+{{- /* The headless client Service (T223): its name resolves to the address of every READY pod,
+       so a gRPC client can balance its calls over them (the ClusterIP above balances only
+       connections). Not-ready pods are left out, unlike the per-partition Services below. */}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "rations.fullname" . }}-headless
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rations.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "rations.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: grpc
+      port: {{ int .Values.port }}
+      targetPort: grpc
+      appProtocol: kubernetes.io/h2c
+{{- range $p := until (int .Values.partitions) }}
+---
+{{ include "rations.partitionService" (list $ $p) }}
+{{- end }}

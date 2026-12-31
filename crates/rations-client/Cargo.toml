@@ -1,0 +1,22 @@
+[package]
+name = "rations-client"
+description = "Network client of rations-server: balancing over pods, retries, typed calls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rations-proto = { path = "../rations-proto" }
+tonic = "0.14"
+parking_lot = "0.12.5"
+tokio = { version = "1", features = ["net", "sync", "time", "rt"] }
+
+[dev-dependencies]
+rations = { path = "../rations" }
+rations-server = { path = "../rations-server" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+
+[lints]
+workspace = true

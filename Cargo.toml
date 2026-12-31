@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/zinde-ai/rations"
+rust-version = "1.90"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Test binaries with full debug info are hundreds of MB each. Line tables keep file and line
+# numbers in backtraces.
+[profile.dev]
+debug = "line-tables-only"
+
+# The heavy tests spend their time in the engine and in the libraries it uses. `opt-level = 1` there makes them
+# several times faster and the build no slower; for every crate it would make the build almost three times as
+# long. Overflow checks and debug assertions stay on. Backtraces have no line numbers inside other people's crates.
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+[profile.dev.package.rations]
+opt-level = 1

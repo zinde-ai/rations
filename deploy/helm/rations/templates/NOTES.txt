@@ -1,0 +1,75 @@
+{{- /* The slot table lists every partition there ever was. `helm template` finds no objects. An upgrade
+       renders this before it changes them, so the layout says how many partitions Helm has made. */}}
+{{- $name := include "rations.fullname" . }}
+{{- $table := lookup "v1" "ConfigMap" .Release.Namespace (printf "%s-slots" $name) }}
+{{- $layout := lookup "v1" "ConfigMap" .Release.Namespace (printf "%s-layout" $name) }}
+{{- $added := lookup "v1" "ConfigMap" .Release.Namespace (printf "%s-layout-added" $name) }}
+{{- $pods := dig "data" "pods" "" $table }}
+{{- $listed := 0 }}
+{{- if $pods }}{{ $listed = len (splitList ";" $pods) }}{{ end }}
+{{- $had := int (dig "data" "partitions" "0" $layout) }}
+{{- $told := int .Values.partitions }}
+{{- $grows := (default dict .Values.autoGrow).enabled }}
+{{- $count := int (dig "data" "partitions" "0" $added) }}
+{{- $most := int (max $had $listed) }}
+{{- /* The slot table does not list a partition whose pods have not started yet. */}}
+{{- range $p := untilStep $most $count 1 }}
+{{- if lookup "apps/v1" "StatefulSet" $.Release.Namespace (include "rations.partitionName" (list $ $p)) }}
+{{- $most = add1 $p | int }}
+{{- end }}
+{{- end }}
+{{- /* Added by the controller, and of the chart from now on. Without the layout nobody knows. */}}
+{{- $handed := list }}
+{{- range $p := untilStep (default $told $had) (int (min $told $count)) 1 }}
+{{- if lookup "apps/v1" "StatefulSet" $.Release.Namespace (include "rations.partitionName" (list $ $p)) }}
+{{- $handed = append $handed $p }}
+{{- end }}
+{{- end }}
+{{- /* Of those that this release does not have, the ones that run on: added by the controller, never made by
+       Helm, and not deleted since. */}}
+{{- $run := list }}
+{{- $gone := list }}
+{{- if not $grows }}
+{{- range $p := untilStep $told $most 1 }}
+{{- $of := and (ge $p $had) (lt $p $count) }}
+{{- if and $of (lookup "apps/v1" "StatefulSet" $.Release.Namespace (include "rations.partitionName" (list $ $p))) }}
+{{- $run = append $run $p }}
+{{- else }}
+{{- $gone = append $gone $p }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- with $handed }}
+Helm looks after partition {{ join ", " . }} from now on, which automatic growth had added. Their pods restart once, one
+at a time. WARNING: with `replicas: 1` and neither persistence.enabled nor s3.bucket THEIR KEYS ARE THEN GONE.
+Settings that this upgrade removes from the values (extraEnv, nodeSelector, podAnnotations) stay in these
+partitions: remove them in an upgrade of their own, before `partitions` is raised.
+Do not go back (`helm rollback`, or a lower `partitions`): that removes these partitions with their keys.
+{{- end }}
+{{- if and $grows (gt $had $told) }}
+WARNING: `partitions` goes from {{ $had }} to {{ $told }}. Helm removes the pods of the partitions from {{ $told }} to {{ sub $had 1 }}, WITH THE KEYS
+THEY HOLD, and calls that need these partitions fail until they are back. The controller of autoGrow makes them
+again, but empty: they have only what their volumes hold. Do not lower `partitions`.
+{{- else if and (not $grows) (gt $most $told) }}
+WARNING: this release has {{ $told }} partition(s), but the cluster was grown to {{ $most }}: raise `partitions` to {{ $most }}.
+{{- with $gone }}
+The pods of partition {{ join ", " . }} are removed, WITH THE KEYS THEY HELD, and calls that need these
+partitions fail until they are back. Partitions are never removed: do not lower `partitions`.
+{{- end }}
+{{- with $run }}
+Automatic growth, which is off now, added partition {{ join ", " . }}. Their pods run on with their keys, but no
+upgrade reaches them, this one included, before `partitions` is raised: they keep their image, their limits and
+their number of pods, whatever `replicas` says. Raise it in the upgrade that turns autoGrow off. With
+`replicas: 1` and neither persistence.enabled nor s3.bucket that loses their keys, because it restarts their
+pods once.
+{{- end }}
+{{- else if and $listed (lt $listed $told) }}
+Partitions are added: {{ $listed }} -> {{ $told }}. Once the new pods are ready, the fullest partition is split
+for each of them, one at a time, while the cluster serves. ClusterStatus shows the progress.
+Never lower `partitions` again: a removed partition takes its keys with it.
+{{- end }}
+{{- if .Values.s3.bucket }}
+DEPRECATED: the S3 sink (the s3.* values) is deprecated and will be removed.
+Durability comes from replicas (replicas, defaultAcks) and local snapshots (--snapshot-dir);
+see docs/OPERATIONS.md in the rations repository.
+{{- end }}

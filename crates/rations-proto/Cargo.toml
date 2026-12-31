@@ -1,0 +1,23 @@
+[package]
+name = "rations-proto"
+description = "The gRPC API of rations (generated from proto/rations/v1/rations.proto)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tonic = "0.14"
+tonic-prost = "0.14"
+prost = "0.14"
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+protoc-bin-vendored = "3"
+
+[dev-dependencies]
+protoc-bin-vendored = "3"
+
+[lints]
+workspace = true

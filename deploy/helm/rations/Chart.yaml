@@ -1,0 +1,7 @@
+apiVersion: v2
+name: rations
+description: "rations in-memory cache cluster: partitions, replicas, leader election with Leases, S3 sink."
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.24.0-0"

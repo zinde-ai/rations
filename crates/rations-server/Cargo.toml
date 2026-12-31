@@ -1,0 +1,85 @@
+[package]
+name = "rations-server"
+description = "gRPC server for rations (single node)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+default-run = "rations-server"
+
+[lib]
+name = "rations_server"
+
+[[bin]]
+name = "rations-server"
+path = "src/main.rs"
+
+[[bin]]
+name = "rations-controller"
+path = "src/bin/rations-controller.rs"
+
+[dependencies]
+rations = { path = "../rations", features = ["chinese", "japanese", "korean"] }
+rations-proto = { path = "../rations-proto" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.14"
+tonic-health = "0.14"
+clap = { version = "4", features = ["derive", "env"] }
+scopeguard = "1.2"
+parking_lot = "0.12.5"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+kube = { version = "5", default-features = false, features = ["client", "rustls-tls", "ring"] }
+k8s-openapi = { version = "0.29.0", features = ["latest"] }
+object_store = { version = "0.14", default-features = false, features = ["aws"] }
+crc32fast = "1.5.5"
+futures = { version = "0.3", default-features = false, features = ["std"] }
+# Metrics (`src/metrics.rs`). HTTP and not gRPC, because Prometheus takes OTLP over HTTP only.
+opentelemetry = { version = "0.33", default-features = false, features = ["metrics"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["metrics"] }
+# Its client may use TLS because `object_store` turns that on for `reqwest`.
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["metrics", "http-proto", "reqwest-blocking-client"] }
+
+# The frames of a reply's body: the status of a call is in the last one (`src/call_times.rs`).
+http-body = "1"
+
+# The allocator of the binary (`src/main.rs`): its count of live bytes is what `ClusterStatus`
+# reports. The library uses neither crate. There is no jemalloc for MSVC.
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = "0.8"
+# `use_std` has the text with what threads keep of the memory that they freed.
+tikv-jemalloc-ctl = { version = "0.8", features = ["stats", "use_std"] }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+bytes = "1.12.2"
+proptest = "1"
+http = "1.5.0"
+tokio = { version = "1", features = ["io-util"] }
+tower-test = "0.4.0"
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "free_memory"
+harness = false
+
+[[bench]]
+name = "acks"
+harness = false
+
+[[bench]]
+name = "restore"
+harness = false
+
+[[bench]]
+name = "grpc"
+harness = false
+
+[[bench]]
+name = "replay"
+harness = false

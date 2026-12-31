@@ -1,0 +1,1937 @@
+// rations gRPC API, version 1.
+//
+// rations is a cache: after a failure the client checks what it needs
+// and reloads from its own source of truth. Every response therefore carries the
+// generation of each partition it touched; a client that sees a generation change
+// knows recent writes may be missing. A single node is partition 0; its generation starts
+// at 1 and increases on every failover, also as seen by every replica.
+//
+// Status code mapping (library error -> gRPC status):
+//
+//   UnknownCollection                     NOT_FOUND
+//   CollectionExists (different schema)   ALREADY_EXISTS
+//   UnknownField, WrongFieldType,
+//     DuplicateField, InvalidNumber,
+//     missing or malformed request field  INVALID_ARGUMENT
+//   TooManyFields, DictionaryFull         RESOURCE_EXHAUSTED
+//   a call that adds data to a partition
+//     that is nearly full                 RESOURCE_EXHAUSTED; NOT applied, see below
+//   any call of Data or Rations to a pod
+//     that runs as many as it may
+//     (--max-calls)                       RESOURCE_EXHAUSTED; nothing was done, retry later. The
+//                                         message starts with "too many calls at once"
+//   AggregateCursor on a pod whose open
+//     cursors take as much memory as they
+//     may (--max-cursor-bytes)            RESOURCE_EXHAUSTED; the message starts with
+//                                         "too many open cursors on this pod"
+//   Search, Data.Query or ListKeys whose
+//     reply is larger than the server
+//     allows (--max-reply-bytes)          RESOURCE_EXHAUSTED; the message starts with
+//                                         "the reply is larger than"; nothing is cut short
+//   Io, Corrupt*, InvalidQueryParts,
+//     a failed server task                INTERNAL
+//   ALL write with fewer than min_insync_replicas replicas in sync
+//                                         UNAVAILABLE, message starts with
+//                                         "NOT_ENOUGH_REPLICAS"; the write was NOT applied
+//   ALL write whose acks did not arrive in time (server ack timeout or
+//     the client's deadline)              DEADLINE_EXCEEDED; the write may still have
+//                                         been applied
+//   unknown acks value                    INVALID_ARGUMENT
+//   write or MASTER read sent to a
+//     replica                             FAILED_PRECONDITION
+//   REPLICA_OK read on a replica that
+//     has not caught up yet               UNAVAILABLE
+//   write to a master that cannot renew
+//     its lease               UNAVAILABLE; the write was NOT applied, retry it
+//                                         (the partition is failing over)
+//   any call but a health check to a pod
+//     that is loading its snapshot        UNAVAILABLE with the metadata key
+//                                         "rations-not-started"; the call was NOT started
+//
+// "rations-not-started" (any value) says that sending the call to another pod cannot run it twice,
+// so do that for every kind of call, as after a connection that could not be opened. Only a pod
+// that is loading its snapshot sends it, and pods do not pass it on.
+//
+// Message size: gRPC's default decode limit of 4 MiB applies; a larger message fails with
+// OUT_OF_RANGE and nothing in it is stored. Keep WriteBatch messages small and stream
+// several. A WriteBatch that ends in an error (unknown collection, bad acks, a cancelled
+// call) gives no count: some records of earlier messages may be applied.
+//
+// Replica nodes reject every write and CreateCollection/DropCollection with
+// FAILED_PRECONDITION. They serve reads with read preference REPLICA_OK; MASTER (or
+// unspecified) reads get FAILED_PRECONDITION, and REPLICA_OK reads get UNAVAILABLE until
+// the replica has caught up with its master once. A master serves both preferences.
+//
+// A nearly full partition: while the memory in use on a partition's master is above a share of its
+// memory limit (--memory-guard-percent), it refuses every call that adds data or may, an
+// overwrite included, with RESOURCE_EXHAUSTED. The write log and the room set aside for it
+// (--log-buffer-bytes) count on neither side:
+//
+//   Data      Insert, Replace, SetFields, WriteBatch
+//   Rations   HashSet, HashSetMany, HashSetIfAbsent, HashIncrement, HashIncrementFloat,
+//             SuggestAdd, CreateIndex, AlterIndex, SetSynonymGroup
+//   Admin     CreateCollection
+//
+// The message names the partition, the memory in use and the threshold. A refused call changes
+// nothing, except the two that write many: a WriteBatch checks before each message, and for each
+// partition that has records in it, and a HashSetMany keeps what was written by then. An index or
+// a collection is created, and an index altered, on no partition if one is full. Only if a
+// partition fills up between that check and the change do the others keep a new collection, or the
+// fields that AlterIndex adds. When there is room, CreateCollection or AlterIndex, sent again,
+// does the rest. A collection that exists with the same schema, and an index that has the fields,
+// take nothing more, so a full partition that has them does not refuse the call.
+// Every other call works: reads, removals, expiry changes, aliases. The partition takes data
+// again by itself once enough of it is deleted or has expired, so retry later, not at once.
+//
+// A missing key is not an error: Get, Exists, Ttl, Expire, Persist and Delete report it
+// in their response. CreateCollection with the same name and schema succeeds again
+// (idempotent); DropCollection of an unknown name succeeds with dropped = false.
+
+syntax = "proto3";
+
+package rations.v1;
+
+// The Go client (go/client) generates its code from this file.
+option go_package = "github.com/zinde-ai/rations/go/client/pb;pb";
+
+// ---------------------------------------------------------------- shared types
+
+// The generation of one partition.
+message PartitionGeneration {
+  uint32 partition = 1;
+  uint64 generation = 2;
+}
+
+// A field name and its value. Values are raw bytes; numeric fields are given as
+// decimal text (for example "12.50") and come back in canonical form ("12.5").
+message Field {
+  string name = 1;
+  bytes value = 2;
+}
+
+// How many replicas must confirm a write. UNSPECIFIED means the server
+// default (LEADER unless configured otherwise).
+//
+//   NONE    returns once the master has received the request, before it is applied.
+//           Fire and forget: no error is reported (an unknown collection, a bad number,
+//           a full dictionary, a partition that is nearly full are all silent and the
+//           write is dropped), and the response carries no outcome:
+//           counts are 0 or false, and a WriteBatch reports the records it accepted as
+//           `written` and rejects none. NONE writes are applied in the order received,
+//           but a later LEADER or ALL write may overtake an earlier NONE write.
+//   LEADER  returns once the master has applied the write; errors are reported.
+//   ALL     applies the write on the master, then returns once every in-sync replica has
+//           applied it as well. Before applying it checks that at least
+//           min_insync_replicas replicas are in sync. A replica that falls out of sync
+//           while the call waits is no longer waited for.
+//
+// For ALL the call waits at most the server's ack timeout, or the client's deadline
+// (grpc-timeout) if that is shorter.
+enum Acks {
+  ACKS_UNSPECIFIED = 0;
+  ACKS_NONE = 1;
+  ACKS_LEADER = 2;
+  ACKS_ALL = 3;
+}
+
+// Where a read may be served from. Single node: only UNSPECIFIED (MASTER)
+// and MASTER are accepted.
+enum ReadPreference {
+  READ_PREFERENCE_UNSPECIFIED = 0;
+  READ_PREFERENCE_MASTER = 1;
+  READ_PREFERENCE_REPLICA_OK = 2;
+}
+
+enum FieldType {
+  FIELD_TYPE_UNSPECIFIED = 0;  // rejected with INVALID_ARGUMENT
+  FIELD_TYPE_TEXT = 1;
+  FIELD_TYPE_NUMERIC = 2;
+  FIELD_TYPE_TAG = 3;  // comma-separated, case-insensitive tokens
+}
+
+message FieldDef {
+  string name = 1;
+  FieldType type = 2;
+}
+
+enum Order {
+  ORDER_UNSPECIFIED = 0;  // ascending
+  ORDER_ASC = 1;
+  ORDER_DESC = 2;
+}
+
+// ---------------------------------------------------------------- data service
+
+service Data {
+  // Stores a record, replacing any existing one under the key.
+  rpc Insert(InsertRequest) returns (WriteResponse);
+  // Same as Insert (the library has one replacing write); kept for the collection API.
+  rpc Replace(InsertRequest) returns (WriteResponse);
+  // Merges the fields into the record, creating it if missing.
+  rpc SetFields(SetFieldsRequest) returns (WriteResponse);
+  rpc RemoveFields(RemoveFieldsRequest) returns (RemoveFieldsResponse);
+  rpc Delete(KeyRequest) returns (DeleteResponse);
+  rpc Get(GetRequest) returns (GetResponse);
+  rpc Exists(ExistsRequest) returns (ExistsResponse);
+  rpc Expire(ExpireRequest) returns (ExpireResponse);
+  rpc Persist(KeyRequest) returns (PersistResponse);
+  rpc Ttl(TtlRequest) returns (TtlResponse);
+  // Client streaming. Each message holds records for one collection. Atomic per record,
+  // not as a whole: after an error some records may be applied. Records the library
+  // rejects (for example a bad number) are listed in the response, the rest are stored.
+  rpc WriteBatch(stream WriteBatchRequest) returns (WriteBatchResponse);
+  // Unless grouped, a reply above the server's size limit fails with RESOURCE_EXHAUSTED.
+  rpc Query(QueryRequest) returns (QueryResponse);
+  rpc Count(CountRequest) returns (CountResponse);
+}
+
+message InsertRequest {
+  string collection = 1;
+  string key = 2;
+  repeated Field fields = 3;
+  // Optional time to live in milliseconds; absent means the record never expires.
+  optional uint64 ttl_ms = 4;
+  Acks acks = 5;
+}
+
+message SetFieldsRequest {
+  string collection = 1;
+  string key = 2;
+  repeated Field fields = 3;
+  Acks acks = 4;
+}
+
+message RemoveFieldsRequest {
+  string collection = 1;
+  string key = 2;
+  repeated string names = 3;
+  Acks acks = 4;
+}
+
+// Request for Delete and Persist.
+message KeyRequest {
+  string collection = 1;
+  string key = 2;
+  Acks acks = 3;
+}
+
+message GetRequest {
+  string collection = 1;
+  string key = 2;
+  ReadPreference read_preference = 3;
+}
+
+message ExistsRequest {
+  string collection = 1;
+  string key = 2;
+  ReadPreference read_preference = 3;
+}
+
+message TtlRequest {
+  string collection = 1;
+  string key = 2;
+  ReadPreference read_preference = 3;
+}
+
+message ExpireRequest {
+  string collection = 1;
+  string key = 2;
+  uint64 ttl_ms = 3;
+  Acks acks = 4;
+}
+
+message WriteResponse {
+  repeated PartitionGeneration generations = 1;
+}
+
+message RemoveFieldsResponse {
+  // How many distinct requested fields the record had.
+  uint64 removed = 1;
+  repeated PartitionGeneration generations = 2;
+}
+
+message DeleteResponse {
+  bool deleted = 1;
+  repeated PartitionGeneration generations = 2;
+}
+
+message GetResponse {
+  bool found = 1;
+  repeated Field fields = 2;
+  repeated PartitionGeneration generations = 3;
+}
+
+message ExistsResponse {
+  bool exists = 1;
+  repeated PartitionGeneration generations = 2;
+}
+
+message ExpireResponse {
+  // False if there was no live record; nothing changed.
+  bool found = 1;
+  repeated PartitionGeneration generations = 2;
+}
+
+message PersistResponse {
+  // True only if a live record had an expiry.
+  bool had_expiry = 1;
+  repeated PartitionGeneration generations = 2;
+}
+
+message TtlResponse {
+  bool found = 1;
+  // False if the record never expires (remaining_ms is then 0).
+  bool has_expiry = 2;
+  uint64 remaining_ms = 3;
+  repeated PartitionGeneration generations = 4;
+}
+
+message BatchRecord {
+  string key = 1;
+  repeated Field fields = 2;
+  optional uint64 ttl_ms = 3;
+}
+
+message WriteBatchRequest {
+  string collection = 1;
+  repeated BatchRecord records = 2;
+  Acks acks = 3;
+}
+
+message RejectedRecord {
+  // Position of the record in the whole stream, counting from 0.
+  uint64 index = 1;
+  string key = 2;
+  // A gRPC status code number (for example 3 for INVALID_ARGUMENT).
+  int32 code = 3;
+  string message = 4;
+}
+
+message WriteBatchResponse {
+  uint64 written = 1;
+  repeated RejectedRecord rejected = 2;
+  repeated PartitionGeneration generations = 3;
+}
+
+// ---------------------------------------------------------------- queries
+
+message Filter {
+  oneof kind {
+    EqFilter eq = 1;
+    InFilter one_of = 2;
+    RangeFilter range = 3;
+    string exists = 4;   // field name
+    string missing = 5;  // field name
+    FilterList all_of = 6;
+    FilterList any_of = 7;
+    Filter negated = 8;
+    bool match_all = 9;  // every record; the value is ignored
+  }
+}
+
+message EqFilter {
+  string field = 1;
+  bytes value = 2;
+}
+
+message InFilter {
+  string field = 1;
+  repeated bytes values = 2;
+}
+
+message FilterList {
+  repeated Filter filters = 1;
+}
+
+// A numeric bound. No bound set means unbounded.
+message Bound {
+  oneof kind {
+    double inclusive = 1;
+    double exclusive = 2;
+  }
+}
+
+message RangeFilter {
+  string field = 1;
+  Bound min = 2;
+  Bound max = 3;
+}
+
+message SortField {
+  string field = 1;
+  Order order = 2;
+}
+
+message GroupSort {
+  oneof key {
+    string field = 1;     // a group_by field
+    uint32 reducer = 2;   // position in reducers
+  }
+  Order order = 3;
+}
+
+message Reducer {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;  // rejected with INVALID_ARGUMENT
+    KIND_COUNT = 1;
+    KIND_SUM = 2;
+    KIND_MIN = 3;
+    KIND_MAX = 4;
+    KIND_AVG = 5;
+  }
+  Kind kind = 1;
+  string field = 2;  // unused for the reducer COUNT
+}
+
+message Projection {
+  oneof kind {
+    bool all_fields = 1;       // default: every field of each record
+    FieldList fields = 2;      // the named fields; an empty list gives keys only
+    bool keys_only = 3;
+    bool count_only = 4;       // no rows, only the total
+  }
+}
+
+message FieldList {
+  repeated string names = 1;
+}
+
+message QueryRequest {
+  string collection = 1;
+  Filter filter = 2;                  // absent means every record
+  repeated SortField sort = 3;
+  repeated string group_by = 4;       // grouped if group_by or reducers is non-empty
+  repeated Reducer reducers = 5;
+  repeated GroupSort group_sort = 6;
+  uint64 offset = 7;
+  optional uint64 limit = 8;          // absent means no limit
+  Projection projection = 9;
+  ReadPreference read_preference = 10;
+}
+
+message Row {
+  string key = 1;
+  repeated Field fields = 2;
+}
+
+// One reducer result.
+message Aggregate {
+  oneof kind {
+    uint64 count = 1;
+    double number = 2;
+    bool no_input = 3;  // the reducer had no input
+  }
+}
+
+// One group-by value; `present` is false for the missing group.
+message GroupValue {
+  bool present = 1;
+  bytes value = 2;
+}
+
+message Group {
+  repeated GroupValue values = 1;
+  repeated Aggregate reduced = 2;
+}
+
+message QueryResponse {
+  // Matches before paging; for a grouped query, the number of groups before paging.
+  uint64 total = 1;
+  repeated Row rows = 2;
+  repeated Group groups = 3;
+  repeated PartitionGeneration generations = 4;
+}
+
+message CountRequest {
+  string collection = 1;
+  Filter filter = 2;
+  ReadPreference read_preference = 3;
+}
+
+message CountResponse {
+  uint64 count = 1;
+  repeated PartitionGeneration generations = 2;
+}
+
+// ---------------------------------------------------------------- admin service
+
+service Admin {
+  // Idempotent: the same name and schema succeeds again.
+  rpc CreateCollection(CreateCollectionRequest) returns (CreateCollectionResponse);
+  // Idempotent: an unknown name succeeds with dropped = false.
+  rpc DropCollection(DropCollectionRequest) returns (DropCollectionResponse);
+  rpc ListCollections(ListCollectionsRequest) returns (ListCollectionsResponse);
+  rpc ClusterStatus(ClusterStatusRequest) returns (ClusterStatusResponse);
+}
+
+message CreateCollectionRequest {
+  string name = 1;
+  repeated FieldDef schema = 2;
+}
+
+message CreateCollectionResponse {
+  // False if the collection already existed with the same schema.
+  bool created = 1;
+  repeated PartitionGeneration generations = 2;
+}
+
+message DropCollectionRequest {
+  string name = 1;
+}
+
+message DropCollectionResponse {
+  bool dropped = 1;
+  repeated PartitionGeneration generations = 2;
+}
+
+message ListCollectionsRequest {}
+
+message ListCollectionsResponse {
+  repeated string names = 1;
+  repeated PartitionGeneration generations = 2;
+}
+
+message ClusterStatusRequest {
+  // Answer only if this node is the master of its partition (FAILED_PRECONDITION on a
+  // replica), so the status has the master's view of its replicas. Used when one pod
+  // collects the status of every partition.
+  bool master_only = 1;
+}
+
+// ------------------------------------------------------------ rations service
+//
+// The search, aggregation, hash, index and suggestion operations (docs/FEATURES.md), one typed
+// call each. Any pod answers; it routes a call for a key to the partition's master and gathers a
+// search or an aggregation from every partition.
+
+service Rations {
+  // ---- indexes (docs/FEATURES.md sections 1 to 3)
+  //
+  // Any pod answers these calls. A failed call is a gRPC status whose message says why:
+  //
+  //   No such index / no such cursor                   NOT_FOUND
+  //   Index already exists, Alias already exists       ALREADY_EXISTS
+  //   the open-cursor limit of an index, or the memory
+  //     that a pod gives its open cursors              RESOURCE_EXHAUSTED
+  //   too many calls at once on the pod                RESOURCE_EXHAUSTED
+  //   a call that adds data to a nearly full partition RESOURCE_EXHAUSTED
+  //   a syntax error, a wrong argument, an
+  //     unsupported option                             INVALID_ARGUMENT
+  //   a partition the pod cannot reach, a cursor
+  //     whose pod is gone, a search with page
+  //     tokens or a call by key prefix while the
+  //     definition of its index differs between
+  //     partitions                                     UNAVAILABLE
+  //   anything else                                    INTERNAL
+  //
+  // CreateIndex, AlterIndex, DropIndex and the alias calls change every partition. They check every
+  // partition first, so one that cannot be reached at that time changes nothing. A change that fails
+  // later, with UNAVAILABLE, DEADLINE_EXCEEDED or a broken connection, MAY HAVE BEEN APPLIED on some
+  // partitions. AlterIndex and DropIndex, sent again, finish it; the others may then be refused by
+  // the partitions that have it (docs/OPERATIONS.md, "Acks and data loss"). Make one such change at
+  // a time.
+
+  // Creates an index over the hashes under its prefixes. If a partition fails, the index is dropped
+  // again on the ones that made it, as far as they can be reached; one whose acks timed out keeps it.
+  rpc CreateIndex(CreateIndexRequest) returns (CreateIndexResponse);
+  // Adds fields to an index. After a failure some partitions may have the fields and others not:
+  // the same call, sent again, adds them to the others and leaves those that have exactly these
+  // fields. INVALID_ARGUMENT, with nothing changed, if every partition has them, or if one has a
+  // field of the same name with other options. NOT_FOUND if a partition does not have the index.
+  // Finish a half-done change before sending another AlterIndex.
+  rpc AlterIndex(AlterIndexRequest) returns (AlterIndexResponse);
+  // SetSynonymGroup sets a whole group of words of an index, in place of the words it had. A
+  // search or an aggregation for one of them then finds the others too. INVALID_ARGUMENT, with
+  // nothing changed, without words, with a word that is empty or has white space, with more than
+  // 100 words or for a 1,001st group. NOT_FOUND if there is no index of that name (no alias).
+  // Sent again it gives the same result and completes a change that failed half way.
+  rpc SetSynonymGroup(SetSynonymGroupRequest) returns (SetSynonymGroupResponse);
+  // DeleteSynonymGroup deletes a group. INVALID_ARGUMENT if no partition has it, NOT_FOUND if
+  // there is no index of that name. Sent again it completes a delete that failed half way.
+  rpc DeleteSynonymGroup(DeleteSynonymGroupRequest) returns (DeleteSynonymGroupResponse);
+  // SynonymGroups lists the groups of an index (by name or alias), in the order of their names.
+  rpc SynonymGroups(SynonymGroupsRequest) returns (SynonymGroupsResponse);
+  // Drops an index; its hashes stay unless `delete_documents` is set. Every partition is asked for
+  // the index first: with one that cannot be reached the call is UNAVAILABLE and drops nothing. A
+  // partition can still fail after that; the same call, sent again, drops the index where it is
+  // left. NOT_FOUND if no partition has an index of this name.
+  rpc DropIndex(DropIndexRequest) returns (DropIndexResponse);
+  // The names of the indexes, sorted.
+  rpc ListIndexes(ListIndexesRequest) returns (ListIndexesResponse);
+  // An index's definition and its number of documents.
+  rpc GetIndex(GetIndexRequest) returns (GetIndexResponse);
+  // Adds an alias, another name for an index. Fails if the alias exists, also on some partitions
+  // only, after a call that failed.
+  rpc AddAlias(AliasRequest) returns (AliasResponse);
+  // Adds an alias or moves it to another index.
+  rpc UpdateAlias(AliasRequest) returns (AliasResponse);
+  // Deletes an alias. The `index` of the request is not used.
+  rpc DeleteAlias(AliasRequest) returns (AliasResponse);
+  // The distinct values of a tag field, sorted.
+  rpc TagValues(TagValuesRequest) returns (TagValuesResponse);
+  // The terms an analyzer makes of a text; nothing is stored. Any pod answers. A text of more than
+  // 64 KiB (65536 bytes) is INVALID_ARGUMENT, and so is one whose terms do not fit in an answer of
+  // 4 MiB (an `ngram` tokenizer makes many terms of a long word): analyze it in parts.
+  rpc Analyze(AnalyzeRequest) returns (AnalyzeResponse);
+
+  // ---- hashes and keys (docs/FEATURES.md section 7)
+  //
+  // A hash lives on the partition of its key; a hash under an index prefix is searchable as
+  // soon as the write returns. A field name must be valid UTF-8. A missing key or field is
+  // not an error: the response says so. A key that holds no hash (a suggestion dictionary)
+  // is FAILED_PRECONDITION.
+
+  // Sets fields; the response counts the new ones.
+  rpc HashSet(HashSetRequest) returns (HashSetResponse);
+  // Sets the fields of many hashes, of any partitions, as a HashSet for each entry in order: the
+  // last value of a repeated key wins. An entry that HashSet would refuse is left out and listed
+  // in `rejected`, and the others are written. The call is not atomic. If a partition cannot be
+  // reached the whole call fails with UNAVAILABLE, and what was written by then stays; the same
+  // call can be sent again, as it sets the same values. In the same way a partition that is nearly
+  // full fails the whole call with RESOURCE_EXHAUSTED, and what the other partitions wrote stays,
+  // as does what the full one wrote before it was full. The limit is the message size of 4 MiB:
+  // a larger request fails with OUT_OF_RANGE and nothing in it is stored.
+  // Each refused entry comes back with a message, so the response to tens of thousands of them
+  // is larger than 4 MiB: raise the receive limit of a client you generate yourself.
+  rpc HashSetMany(HashSetManyRequest) returns (HashSetManyResponse);
+  rpc HashGet(HashGetRequest) returns (HashGetResponse);
+  rpc HashGetMany(HashGetManyRequest) returns (HashGetManyResponse);
+  // Every field and value. For an indexed hash the order is unspecified.
+  rpc HashGetAll(HashKeyRequest) returns (HashGetAllResponse);
+  // Deleting the last field deletes the hash.
+  rpc HashRemove(HashRemoveRequest) returns (HashRemoveResponse);
+  // Sets the field only if it is not there yet.
+  rpc HashSetIfAbsent(HashFieldValueRequest) returns (HashSetIfAbsentResponse);
+  rpc HashHas(HashFieldRequest) returns (HashHasResponse);
+  rpc HashLen(HashKeyRequest) returns (HashLenResponse);
+  rpc HashFieldNames(HashKeyRequest) returns (HashFieldNamesResponse);
+  rpc HashFieldValues(HashKeyRequest) returns (HashFieldValuesResponse);
+  // The length of a field's value in bytes; 0 if it is missing.
+  rpc HashFieldLen(HashFieldRequest) returns (HashLenResponse);
+  // Adds to an integer field (a missing one counts as 0).
+  rpc HashIncrement(HashIncrementRequest) returns (HashIncrementResponse);
+  // Adds to a float field; the result is the shortest decimal text that
+  // reads back as the same number, without an exponent.
+  rpc HashIncrementFloat(HashIncrementFloatRequest) returns (HashIncrementFloatResponse);
+  // Random fields. Without `count` one field (or none); a positive count gives distinct
+  // fields, a negative one may repeat them.
+  rpc HashRandomFields(HashRandomFieldsRequest) returns (HashFieldsResponse);
+  // The fields whose name matches a glob; always the whole matching set (no cursor).
+  rpc HashFieldsMatching(HashFieldsMatchingRequest) returns (HashFieldsResponse);
+  // Deletes hashes (and suggestion dictionaries); counts those that existed.
+  rpc DeleteKeys(KeysRequest) returns (KeyCountResponse);
+  // Counts the keys that exist.
+  rpc KeyExists(KeysRequest) returns (KeyCountResponse);
+  // The keys of every partition matching the glob, sorted. A listing above the server's size
+  // limit fails with RESOURCE_EXHAUSTED: use a narrower pattern.
+  rpc ListKeys(ListKeysRequest) returns (ListKeysResponse);
+  // The key expires after `seconds`; 0 or less deletes it. `applied` is false if
+  // the key does not exist.
+  rpc ExpireKey(ExpireKeyRequest) returns (AppliedResponse);
+  // The key expires at a Unix time in seconds.
+  rpc ExpireKeyAt(ExpireKeyRequest) returns (AppliedResponse);
+  // What is left of a key's time to live.
+  rpc KeyTtl(HashKeyRequest) returns (KeyTtlResponse);
+  // Removes the expiry of a key; `applied` is true only if there was one.
+  rpc PersistKey(HashKeyRequest) returns (AppliedResponse);
+
+  // ---- search (docs/FEATURES.md sections 4 and 5)
+
+  // Searches an index (or an alias) with a query string and typed options. Any
+  // pod answers; it gathers the matches of every partition. A reply above the server's size
+  // limit fails with RESOURCE_EXHAUSTED: read it in pages or return fewer fields.
+  rpc Search(SearchRequest) returns (SearchResponse);
+
+  // ---- aggregation and cursors (docs/FEATURES.md section 6)
+
+  // Runs a pipeline over the matches of a query and returns all the rows.
+  rpc Aggregate(AggregateRequest) returns (AggregateResponse);
+  // As Aggregate, but returns the first batch of rows and a cursor to read the rest
+  // by. The pod that answered keeps the rest in memory; the cursor id names that
+  // pod, so any pod answers CursorRead and CursorDelete for it. A cursor idle for longer than
+  // `max_idle_ms` (at most and by default 300000) is freed, an index has at most 128 open
+  // cursors, and a cursor of a dropped index is gone. A cursor lost with its pod is NOT_FOUND.
+  rpc AggregateCursor(AggregateCursorRequest) returns (CursorBatchResponse);
+  // The next batch of a cursor; the batch with `id` 0 is the last and the cursor is gone.
+  rpc CursorRead(CursorReadRequest) returns (CursorBatchResponse);
+  rpc CursorDelete(CursorRequest) returns (CursorDeleteResponse);
+  // Frees the cursors of this pod that are idle for too long; how many it freed.
+  rpc CursorSweep(CursorSweepRequest) returns (CursorSweepResponse);
+
+  // ---- suggestions (docs/FEATURES.md section 1)
+  //
+  // A dictionary is named like a key and lives on that key's partition. A suggestion must be
+  // valid UTF-8; a dictionary name that is a hash is FAILED_PRECONDITION.
+
+  // Adds a string (or changes its score); the dictionary's size after it. A string that is
+  // empty or longer than 255 characters is ignored.
+  rpc SuggestAdd(SuggestAddRequest) returns (SuggestAddResponse);
+  // The strings that start with a prefix (2 to 100 characters), best score first.
+  rpc SuggestGet(SuggestGetRequest) returns (SuggestGetResponse);
+  rpc SuggestDelete(SuggestDeleteRequest) returns (SuggestDeleteResponse);
+  rpc SuggestLen(SuggestLenRequest) returns (SuggestLenResponse);
+}
+
+message SuggestAddRequest {
+  string dict = 1;
+  string text = 2;
+  double score = 3;
+  // Add `score` to the string's score instead of replacing it.
+  bool incr = 4;
+  optional bytes payload = 5;
+}
+
+message SuggestAddResponse {
+  uint64 size = 1;
+}
+
+message SuggestGetRequest {
+  string dict = 1;
+  string prefix = 2;
+  // Also strings within one edit of the prefix.
+  bool fuzzy = 3;
+  // At most this many; absent means 5.
+  optional uint32 max = 4;
+  bool with_scores = 5;
+  bool with_payloads = 6;
+  // Drop the strings that score far below the best.
+  bool trim = 7;
+}
+
+message Suggestion {
+  string text = 1;
+  // Set with `with_scores`.
+  optional double score = 2;
+  // Set with `with_payloads`, for a string that has one.
+  optional bytes payload = 3;
+}
+
+message SuggestGetResponse {
+  repeated Suggestion suggestions = 1;
+}
+
+message SuggestDeleteRequest {
+  string dict = 1;
+  string text = 2;
+}
+
+message SuggestDeleteResponse {
+  bool deleted = 1;
+}
+
+message SuggestLenRequest {
+  string dict = 1;
+}
+
+message SuggestLenResponse {
+  uint64 len = 1;
+}
+
+// Loads document fields into the rows: the ones named, or every field with `all`.
+message AggregateLoad {
+  repeated ReturnField fields = 1;
+  bool all = 2;
+}
+
+// A reducer of a `group_by`: a function, its arguments and the name its result is shown under
+// (docs/FEATURES.md section 6 lists the functions: COUNT, SUM, AVG, MIN, MAX, STDDEV, TOLIST,
+// FIRST_VALUE, RANDOM_SAMPLE, COUNT_DISTINCT, COUNT_DISTINCTISH, QUANTILE). A field is written
+// with an `@` in the arguments (`@price`).
+message AggregateReducer {
+  string function = 1;
+  repeated string args = 2;
+  string alias = 3;
+}
+
+message AggregateGroupBy {
+  // Field names, with or without `@`.
+  repeated string fields = 1;
+  repeated AggregateReducer reducers = 2;
+}
+
+// Sets `alias` on every row to the value of an expression.
+message AggregateApply {
+  string expression = 1;
+  string alias = 2;
+}
+
+message AggregateSortKey {
+  string field = 1;
+  Order order = 2;
+}
+
+// Sorts the rows by the keys. With `max` only that many rows are kept.
+message AggregateSort {
+  repeated AggregateSortKey keys = 1;
+  optional uint64 max = 2;
+}
+
+message AggregateStep {
+  oneof kind {
+    AggregateLoad load = 1;
+    AggregateGroupBy group_by = 2;
+    AggregateApply apply = 3;
+    string filter = 4;  // an expression
+    AggregateSort sort_by = 5;
+    SearchLimit limit = 6;
+  }
+}
+
+message AggregateRequest {
+  // An index name or an alias; empty with `key_prefix`.
+  string index = 1;
+  string query = 2;
+  // The steps, run in this order.
+  repeated AggregateStep steps = 3;
+  map<string, bytes> params = 4;
+  optional uint32 dialect = 5;
+  bool verbatim = 6;
+  // Each row starts with its document's score as `__score`.
+  bool add_scores = 7;
+  // Accepted and not enforced.
+  optional uint64 timeout_ms = 8;
+  // Words are looked for in these text fields only.
+  repeated string in_fields = 9;
+  // Instead of `index`: a call over the hashes whose key starts with this prefix, on an index that
+  // the pod picks (docs/SPEC.md section 4). The empty prefix stands for all keys. Exactly one of the two
+  // is given: both or neither, and a call that no index over the prefix can answer, are
+  // INVALID_ARGUMENT; a prefix that is not the one prefix of any index is NOT_FOUND.
+  optional string key_prefix = 10;
+}
+
+message AggregateCursorRequest {
+  AggregateRequest aggregate = 1;
+  // Rows in a batch; absent means 1000.
+  optional uint32 count = 2;
+  optional uint32 max_idle_ms = 3;
+}
+
+// A value of a row: null, text (numbers as decimal text) or a list of texts.
+message AggregateValue {
+  oneof kind {
+    bool null = 1;
+    bytes text = 2;
+    AggregateList list = 3;
+  }
+}
+
+message AggregateList {
+  repeated bytes items = 1;
+}
+
+message AggregateField {
+  string name = 1;
+  AggregateValue value = 2;
+}
+
+message AggregateRow {
+  repeated AggregateField fields = 1;
+}
+
+message AggregateResponse {
+  // How many groups there are, or how many documents once sorted. For documents that are not
+  // sorted: how many were read until the first row, which is not a count of the documents.
+  uint64 total = 1;
+  repeated AggregateRow rows = 2;
+  // The name of the index that answered, also if the request named an alias.
+  string index = 3;
+  // Why the rows ended early: an `apply` or `filter` read a field that a document lacks, so the
+  // rows stop before it. Empty when nothing did; at most one text today.
+  repeated string warnings = 4;
+}
+
+message CursorBatchResponse {
+  // The id to read the next batch by; 0 when this is the last batch.
+  int64 id = 1;
+  // A count of groups in the first batch and 0 after it.
+  uint64 total = 2;
+  repeated AggregateRow rows = 3;
+  // The name of the index that answered; the next batch is read through it.
+  string index = 4;
+  // As `AggregateResponse.warnings`. Only the last batch (id 0) has them, also when it has no row.
+  repeated string warnings = 5;
+}
+
+message CursorReadRequest {
+  string index = 1;
+  int64 id = 2;
+  // Rows in the batch; absent means the cursor's own size.
+  optional uint32 count = 3;
+}
+
+message CursorRequest {
+  string index = 1;
+  int64 id = 2;
+}
+
+message CursorDeleteResponse {}
+
+message CursorSweepRequest {
+  string index = 1;
+}
+
+message CursorSweepResponse {
+  uint64 freed = 1;
+}
+
+// The first `offset` matches are skipped, then at most `count` are returned.
+message SearchLimit {
+  uint64 offset = 1;
+  uint64 count = 2;
+}
+
+// One field to return: its name and, if set, the name it is shown under.
+message ReturnField {
+  string name = 1;
+  string alias = 2;
+}
+
+// Keeps the documents whose numeric field is between two bounds. No bound set means unbounded.
+message NumericFilter {
+  string field = 1;
+  Bound min = 2;
+  Bound max = 3;
+}
+
+// The text fields are cut down to the fragments around the query's words. `frags` is how many
+// fragments, `len` how many words in one, `separator` what follows each. Without `fields`:
+// every text field.
+message Summarize {
+  repeated string fields = 1;
+  optional uint32 frags = 2;
+  optional uint32 len = 3;
+  optional string separator = 4;
+}
+
+// The query's words are wrapped in tags (`<b>` and `</b>` without `open` and `close`).
+message Highlight {
+  repeated string fields = 1;
+  string open = 2;
+  string close = 3;
+}
+
+// One of its values, or a range of its number: a condition on one field. The values are data, not
+// query syntax: nothing in them needs an escape.
+message FieldFilter {
+  // No kind is INVALID_ARGUMENT.
+  oneof kind {
+    TagFilter tag = 1;
+    // A field that is not in the index or not numeric is INVALID_ARGUMENT here, where the `filters`
+    // of a search find nothing.
+    NumericFilter range = 2;
+  }
+}
+
+// The field has one of the values: a tag of a tag field, or one word of a text field as it is
+// written.
+message TagFilter {
+  string field = 1;
+  // Any one of them is enough; none is INVALID_ARGUMENT. Spaces around a tag are ignored.
+  repeated string values = 2;
+}
+
+// Words looked for, each in any of the fields. The words are data, not query syntax.
+message TextQuery {
+  // White space separates the words, and each field reads a word as it reads a stored value. More
+  // than 4 KiB (4096 bytes) is INVALID_ARGUMENT.
+  string words = 1;
+  // The text fields to look in, by name or alias; empty: every text field of the index.
+  repeated string fields = 2;
+  // Reads the words in place of the analyzer of each field; absent: each field uses its own.
+  optional AnalyzerRef analyzer = 3;
+  // The code of a language that the fields declare (`en`): only that version of each field is
+  // searched, and a document without it is not found. Absent: all the versions.
+  optional string language = 4;
+}
+
+message SearchRequest {
+  // An index name or an alias; empty with `key_prefix`.
+  string index = 1;
+  // The query: `*`, `@cat:{shoes} @price:[10 20]`, `red hat`, ... (docs/FEATURES.md section 4).
+  // It may be empty next to `field_filters`, `text` or `should`, and then asks for nothing itself.
+  string query = 2;
+  // Absent: the first 10 matches. At most 1,000,000 are skipped and returned together.
+  optional SearchLimit limit = 3;
+  // One field; absent: no order guaranteed. ORDER_UNSPECIFIED sorts ascending.
+  optional SortField sort_by = 4;
+  // Only these fields (and under these names); empty: every field.
+  repeated ReturnField return_fields = 5;
+  // The keys only.
+  bool no_content = 6;
+  bool with_scores = 7;
+  // The explanation of each score (implies `with_scores`).
+  bool explain_score = 8;
+  // The value each document was sorted by.
+  bool with_sort_keys = 9;
+  // A scorer name; absent is BM25STD, the only one.
+  string scorer = 10;
+  // Words are looked for in these text fields only.
+  repeated string in_fields = 11;
+  // Only these documents.
+  repeated string in_keys = 12;
+  repeated NumericFilter filters = 13;
+  // The `$name`s of the query (dialect 2 and later).
+  map<string, bytes> params = 14;
+  optional uint32 dialect = 15;
+  bool verbatim = 16;
+  // How far apart the words of a plain query may be, and whether they must come in order.
+  optional uint32 slop = 17;
+  bool in_order = 18;
+  optional Summarize summarize = 19;
+  optional Highlight highlight = 20;
+  // The language of the stems of the query: `english` is the only one. The `language` of `text`
+  // chooses the version of a field.
+  string language = 21;
+  // Accepted and not enforced.
+  optional uint64 timeout_ms = 22;
+  // Asks for a token with the page, to continue after it with `after`. An index without a text
+  // field then lists by key when there is no `sort_by`. While the definition of the index is
+  // changing and differs between partitions, a search with this or `after` is UNAVAILABLE (or
+  // INVALID_ARGUMENT, if the change has already ended the token in `after`).
+  bool with_page_token = 23;
+  // The `page_token` of the page before: returns what follows it, and the next token. Empty: from
+  // the start. Any pod takes it. The index, the query and the options that choose or order the
+  // documents must be those of that page; `limit` and what is returned of each document may
+  // change. A damaged token, one of an unknown version, one of another search, one made before the
+  // definition of the index changed and one with an offset above 0 are INVALID_ARGUMENT.
+  bytes after = 24;
+  // Conditions that must all hold, next to `query`, `text` and `filters`.
+  repeated FieldFilter field_filters = 25;
+  // Words that must all be found in chosen fields, next to `query` and the filters.
+  optional TextQuery text = 26;
+  // Instead of `index`: a call over the hashes whose key starts with this prefix, on an index that
+  // the pod picks (docs/SPEC.md section 3). The empty prefix stands for all keys. Exactly one of the two
+  // is given: both or neither, and a call that no index over the prefix can answer, are
+  // INVALID_ARGUMENT; a prefix that is not the one prefix of any index is NOT_FOUND.
+  // The page after a token comes from the index of that token.
+  optional string key_prefix = 27;
+  // Words that only raise the score, each on its own, as `~word` in a query: they never decide which
+  // documents are found, so alone they find every one. They may have other fields, another analyzer
+  // and another language than `text`; a document without that language is still found. The limit and
+  // the errors are those of `text`, and an error names `should`. A server older than this field
+  // ignores it without an error.
+  optional TextQuery should = 28;
+}
+
+// How a score came about: a text and the parts it is made of.
+message ScoreExplanation {
+  string text = 1;
+  repeated ScoreExplanation children = 2;
+}
+
+// What a document was sorted by; a message with no `kind` is a document that has no value
+// for the field.
+message SortKey {
+  oneof kind {
+    double number = 1;
+    bytes text = 2;
+  }
+}
+
+message SearchDocument {
+  string key = 1;
+  // Set with `with_scores` (1 on an index without a text field).
+  optional double score = 2;
+  optional ScoreExplanation explanation = 3;
+  // Set with `with_sort_keys`.
+  optional SortKey sort_key = 4;
+  // The fields shown, as `return_fields`, `summarize` and `highlight` made them; none with
+  // `no_content`.
+  repeated Field fields = 5;
+}
+
+message SearchResponse {
+  // How many documents matched, not only those of the page.
+  uint64 total = 1;
+  repeated SearchDocument documents = 2;
+  // Where the page ended, for `after`, if the request asked for it. Empty: not asked for, or the
+  // page is not full, so nothing follows. Opaque, but not encrypted: it holds the last key with
+  // its sort value, or with its score and the statistics of the words of the query. Those make it
+  // large when a pattern matches many words, and it counts towards the message size limit.
+  bytes page_token = 3;
+  // The name of the index that answered, also if the request named an alias.
+  string index = 4;
+}
+
+message HashKeyRequest {
+  string key = 1;
+}
+
+message HashFieldRequest {
+  string key = 1;
+  string field = 2;
+}
+
+message HashFieldValueRequest {
+  string key = 1;
+  string field = 2;
+  bytes value = 3;
+}
+
+message HashSetRequest {
+  string key = 1;
+  repeated Field fields = 2;
+}
+
+message HashSetResponse {
+  // How many of the fields were new.
+  uint64 added = 1;
+}
+
+// A hash to write: its key and one field or more.
+message HashEntry {
+  string key = 1;
+  repeated Field fields = 2;
+}
+
+message HashSetManyRequest {
+  repeated HashEntry entries = 1;
+}
+
+message HashSetManyResponse {
+  // How many entries were written; a repeated key counts each time.
+  uint64 written = 1;
+  // How many fields were new, over all the entries written.
+  uint64 new_fields = 2;
+  // The entries that were not written, in the order of the request.
+  repeated RejectedHash rejected = 3;
+}
+
+// An entry that was not written, and why.
+message RejectedHash {
+  string key = 1;
+  string message = 2;
+}
+
+message HashGetRequest {
+  string key = 1;
+  string field = 2;
+}
+
+message HashGetResponse {
+  bool found = 1;
+  bytes value = 2;
+}
+
+message HashGetManyRequest {
+  string key = 1;
+  repeated string fields = 2;
+}
+
+message OptionalValue {
+  bool found = 1;
+  bytes value = 2;
+}
+
+message HashGetManyResponse {
+  // One for each requested field, in order.
+  repeated OptionalValue values = 1;
+}
+
+message HashGetAllResponse {
+  repeated Field fields = 1;
+}
+
+message HashRemoveRequest {
+  string key = 1;
+  repeated string fields = 2;
+}
+
+message HashRemoveResponse {
+  uint64 removed = 1;
+}
+
+message HashSetIfAbsentResponse {
+  bool set = 1;
+}
+
+message HashHasResponse {
+  bool exists = 1;
+}
+
+message HashLenResponse {
+  uint64 len = 1;
+}
+
+message HashFieldNamesResponse {
+  repeated string names = 1;
+}
+
+message HashFieldValuesResponse {
+  repeated bytes values = 1;
+}
+
+message HashIncrementRequest {
+  string key = 1;
+  string field = 2;
+  sint64 by = 3;
+}
+
+message HashIncrementResponse {
+  sint64 value = 1;
+}
+
+message HashIncrementFloatRequest {
+  string key = 1;
+  string field = 2;
+  double by = 3;
+}
+
+message HashIncrementFloatResponse {
+  string value = 1;
+}
+
+message HashRandomFieldsRequest {
+  string key = 1;
+  optional sint64 count = 2;
+  // Return the values too (needs `count`).
+  bool with_values = 3;
+}
+
+message HashFieldsMatchingRequest {
+  string key = 1;
+  // A glob over field names; empty matches all.
+  string pattern = 2;
+  // Return the names only.
+  bool no_values = 3;
+}
+
+// Fields; `value` is empty where the values were not asked for.
+message HashFieldsResponse {
+  repeated Field fields = 1;
+}
+
+message KeysRequest {
+  repeated string keys = 1;
+}
+
+message KeyCountResponse {
+  uint64 count = 1;
+}
+
+message ListKeysRequest {
+  string pattern = 1;
+}
+
+message ListKeysResponse {
+  repeated string keys = 1;
+}
+
+message ExpireKeyRequest {
+  string key = 1;
+  // Seconds from now for ExpireKey, a Unix time in seconds for ExpireKeyAt.
+  sint64 seconds = 2;
+}
+
+message AppliedResponse {
+  bool applied = 1;
+}
+
+message KeyTtlResponse {
+  bool found = 1;
+  // False if the key never expires (remaining_ms is then 0).
+  bool has_expiry = 2;
+  uint64 remaining_ms = 3;
+}
+
+enum IndexFieldType {
+  INDEX_FIELD_TYPE_UNSPECIFIED = 0;  // rejected with INVALID_ARGUMENT
+  INDEX_FIELD_TYPE_TEXT = 1;
+  INDEX_FIELD_TYPE_TAG = 2;
+  INDEX_FIELD_TYPE_NUMERIC = 3;
+}
+
+// One field of an index schema.
+message IndexField {
+  // The hash field it reads.
+  string name = 1;
+  // The name queries use; empty means the hash field's name.
+  string alias = 2;
+  IndexFieldType type = 3;
+  bool sortable = 4;
+  // A sortable field sorts by its value as written, not lower-cased.
+  bool unf = 5;
+  // Stored but not indexed.
+  bool no_index = 6;
+  // The separator of a tag field, one byte; empty means ",".
+  string separator = 7;
+  // A tag field matches with case.
+  bool case_sensitive = 8;
+  bool index_empty = 9;
+  bool index_missing = 10;
+  // The words of a text field are not stemmed.
+  bool no_stem = 11;
+  // The weight of a text field in scores; absent means 1.
+  optional double weight = 12;
+  bool with_suffix_trie = 13;
+  // The analyzer of a text field: a built-in one (`english`, `standard`, `keyword` or another
+  // language, such as `spanish` or `chinese`) or one of the `analyzers` of the index. Absent: `english`, or
+  // `standard` with `no_stem`; the two cannot be given together. GetIndex shows it if it was given.
+  optional string analyzer = 14;
+  // The languages of a text field, at most 64. Each is a version of the field: a text field of its
+  // own that reads the hash field `name.code`. The hash field `name` is then not indexed.
+  // `analyzer` and `no_stem` cannot be given with it. GetIndex leaves it empty and shows each
+  // version as a field, with its `language`.
+  repeated FieldLanguage languages = 15;
+  // Set by GetIndex only, on a version of a field with languages: its code. The `name` and the
+  // `alias` of the version end in `.` and the code. INVALID_ARGUMENT in a request.
+  optional string language = 16;
+}
+
+// A language of a text field, and the analyzer of the text in it.
+message FieldLanguage {
+  // Two or three lower-case letters, then parts of letters and digits after a `-` (`en`, `pt-br`).
+  string code = 1;
+  // A built-in analyzer or one of the `analyzers` of the index.
+  string analyzer = 2;
+}
+
+// What cuts a text into terms, the first step of an analyzer.
+message AnalyzerTokenizer {
+  // No kind is INVALID_ARGUMENT.
+  oneof kind {
+    // Words, split at white space and punctuation; the value is ignored.
+    bool standard = 1;
+    // The whole text is one term; the value is ignored.
+    bool keyword = 2;
+    // Every run of `min` to `max` characters inside each word.
+    GramSizes ngram = 3;
+    // As `ngram`, but only the runs from the start of the word.
+    GramSizes edge_ngram = 4;
+    // The text between the matches of a pattern.
+    RegexSplit regex_split = 5;
+    // Each match of a group of a pattern.
+    RegexCapture regex_capture = 6;
+  }
+}
+
+// The sizes of the grams of a word, in characters: 1 <= min <= max <= 15.
+message GramSizes {
+  uint32 min = 1;
+  uint32 max = 2;
+}
+
+// A pattern has the syntax of the Rust `regex` crate and at most 1000 bytes, and may not match
+// the empty string. Finding all its matches takes at worst time quadratic in the length of the text
+// (`a[^b]*b|a` on many `a`), and nothing limits it: keep patterns simple where values are long.
+message RegexSplit {
+  // Its matches separate the terms.
+  string pattern = 1;
+}
+
+message RegexCapture {
+  // As in RegexSplit, with the same worst-case time.
+  string pattern = 1;
+  // The group whose text is the term; 0 is the whole match.
+  uint32 group = 2;
+}
+
+// A step that rewrites, drops or adds terms.
+enum AnalyzerFilter {
+  ANALYZER_FILTER_UNSPECIFIED = 0;  // rejected with INVALID_ARGUMENT
+  // Writes every term in lower case.
+  ANALYZER_FILTER_LOWERCASE = 1;
+  // Drops the English stopwords.
+  ANALYZER_FILTER_ENGLISH_STOPWORDS = 2;
+  // Adds the English stem of a term, written `+stem`, after it. The stemmer reads lower case, so
+  // the filter for it comes first.
+  ANALYZER_FILTER_ENGLISH_STEM = 3;
+  // Writes Latin letters without their accents, and `ß`, `æ`, `œ`, `ø`, `ł`, `đ`, `ð` and `þ` as
+  // `ss`, `ae`, `oe`, `o`, `l`, `d`, `d` and `th`. It goes after the English stopwords and before
+  // the English stem. A gram tokenizer cuts the word after its accents are folded.
+  ANALYZER_FILTER_FOLD_ACCENTS = 4;
+}
+
+// What an analyzer does with a text: it cuts it into terms and runs the filters on them.
+message AnalyzerDefinition {
+  // Needed.
+  AnalyzerTokenizer tokenizer = 1;
+  // They run in this order; at most 16.
+  repeated AnalyzerFilter filters = 2;
+}
+
+// A custom analyzer of an index.
+message NamedAnalyzer {
+  // The name its text fields use; not that of a built-in analyzer, and not used twice.
+  string name = 1;
+  AnalyzerDefinition definition = 2;
+}
+
+// Which analyzer a call uses.
+message AnalyzerRef {
+  // No kind is INVALID_ARGUMENT.
+  oneof kind {
+    // A built-in analyzer by its name: `english`, `standard`, `keyword` or another language, such
+    // as `spanish` or `chinese`.
+    string builtin = 1;
+    IndexAnalyzer index = 2;
+    // A definition given in place; no index needs to have it.
+    AnalyzerDefinition inline = 3;
+  }
+}
+
+// An analyzer by the name that the text fields of an index use: a custom analyzer of the index or
+// a built-in one.
+message IndexAnalyzer {
+  // An index name or an alias. An index that does not exist is NOT_FOUND.
+  string index = 1;
+  string name = 2;
+}
+
+message AnalyzeRequest {
+  // Needed.
+  AnalyzerRef analyzer = 1;
+  // At most 64 KiB.
+  bytes text = 2;
+}
+
+message AnalyzeResponse {
+  // In the order they stand in the text.
+  repeated AnalyzerTerm terms = 1;
+}
+
+message AnalyzerTerm {
+  // The term as an index stores it: a word, a gram, a `+stem` or the whole value.
+  bytes text = 1;
+  // Which of the words that are kept it comes from, counted from 0. The grams and the stem of a
+  // word have the position and the range of the word.
+  uint32 position = 2;
+  // Where its word starts in the text and where it ends (after its last byte), in bytes.
+  uint64 start = 3;
+  uint64 end = 4;
+}
+
+// The storage options of an index. GetIndex shows them. An index with NO_OFFSETS refuses
+// phrases, `slop` and `in_order`. With NO_OFFSETS or NO_HL `highlight` marks no word. The others
+// change nothing.
+enum IndexStorageOption {
+  INDEX_STORAGE_OPTION_UNSPECIFIED = 0;  // rejected with INVALID_ARGUMENT
+  INDEX_STORAGE_OPTION_MAX_TEXT_FIELDS = 1;
+  INDEX_STORAGE_OPTION_NO_OFFSETS = 2;
+  INDEX_STORAGE_OPTION_NO_HL = 3;
+  INDEX_STORAGE_OPTION_NO_FIELDS = 4;
+  INDEX_STORAGE_OPTION_NO_FREQS = 5;
+}
+
+message CreateIndexRequest {
+  string name = 1;
+  // The key prefixes whose hashes it holds; empty means every hash.
+  repeated string prefixes = 2;
+  // A filter expression (`@price > 10`); empty means no filter.
+  string filter = 3;
+  // The default score of a document, from 0 to 1; absent means 1.
+  optional double default_score = 4;
+  // The language of the stems of the index; empty means english, the only language accepted. The
+  // `languages` of a field name the languages its text is written in.
+  string language = 5;
+  repeated IndexStorageOption storage_options = 6;
+  repeated IndexField fields = 7;
+  // The custom analyzers, which the text fields name; at most 64.
+  repeated NamedAnalyzer analyzers = 8;
+  // Where several indexes can answer a call with a `key_prefix`, the one with the highest priority
+  // does. It cannot be changed later.
+  int32 priority = 9;
+}
+
+message CreateIndexResponse {}
+
+message AlterIndexRequest {
+  string name = 1;
+  // The fields to add; the index is rebuilt over the hashes it holds.
+  repeated IndexField add_fields = 2;
+}
+
+message AlterIndexResponse {}
+
+message SetSynonymGroupRequest {
+  string index = 1;
+  string group = 2;
+  repeated string words = 3;
+}
+
+message SetSynonymGroupResponse {}
+
+message DeleteSynonymGroupRequest {
+  string index = 1;
+  string group = 2;
+}
+
+message DeleteSynonymGroupResponse {}
+
+message SynonymGroupsRequest {
+  string index = 1;
+}
+
+message SynonymGroup {
+  string name = 1;
+  repeated string words = 2;
+}
+
+message SynonymGroupsResponse {
+  repeated SynonymGroup groups = 1;
+}
+
+message DropIndexRequest {
+  string name = 1;
+  // Delete the hashes too.
+  bool delete_documents = 2;
+}
+
+message DropIndexResponse {}
+
+message ListIndexesRequest {}
+
+message ListIndexesResponse {
+  repeated string names = 1;
+}
+
+message GetIndexRequest {
+  string name = 1;
+}
+
+message GetIndexResponse {
+  string name = 1;
+  repeated string prefixes = 2;
+  string filter = 3;
+  double default_score = 4;
+  repeated IndexStorageOption storage_options = 5;
+  repeated IndexField fields = 6;
+  // How many hashes the index holds, over every partition.
+  uint64 num_docs = 7;
+  // The custom analyzers, in the order they were given.
+  repeated NamedAnalyzer analyzers = 8;
+  // About how many bytes of memory the index takes, estimated from a sample and summed over the
+  // partitions, one copy of each (replicas are not counted). They can be too low if a few
+  // values among many small ones are very large. Both are 0 when unknown: while a partition runs
+  // a version that does not tell, or cannot be asked.
+  //
+  // The index's own copy of its records: the keys, the values and what finds them.
+  uint64 data_bytes = 9;
+  // What only searches use: record sets, words, tags and number ranges.
+  uint64 index_bytes = 10;
+  // The priority the index was created with, 0 without one.
+  int32 priority = 11;
+}
+
+message AliasRequest {
+  string alias = 1;
+  string index = 2;
+}
+
+message AliasResponse {}
+
+message TagValuesRequest {
+  string index = 1;
+  string field = 2;
+}
+
+message TagValuesResponse {
+  repeated bytes values = 1;
+}
+
+// ------------------------------------------------------------ internal service
+//
+// Internal: a pod that fans a Query or Count out to every partition calls this on one pod of
+// each partition. Not for clients. The read preference of `query` applies: a
+// MASTER read must reach the partition's master (a replica answers FAILED_PRECONDITION).
+
+service Internal {
+  // The mergeable part of a query over this partition's records (library QueryParts,
+  // encoded), to be merged with the parts of the other partitions.
+  rpc QueryParts(PartsRequest) returns (PartsResponse);
+  // For pods only: a key operation, an index change or a cursor read that the pod a client
+  // talks to forwards to the pod that owns it. The words of the message are a private encoding
+  // between pods, not an API: they change without notice.
+  rpc Forward(ForwardRequest) returns (ForwardReply);
+}
+
+// Between pods only: the forwarded operation, its name and arguments as words.
+message ForwardRequest {
+  repeated bytes args = 1;
+}
+
+// Between pods only: the reply to a forwarded operation.
+message ForwardReply {
+  oneof kind {
+    string simple = 1;
+    bytes error = 2;
+    int64 integer = 3;
+    bytes bulk = 4;
+    bool null = 5;
+    ForwardReplies array = 6;
+    // Keys and values alternating.
+    ForwardReplies map = 7;
+  }
+}
+
+// Between pods only: the items of an array or a map in a `ForwardReply`.
+message ForwardReplies {
+  repeated ForwardReply items = 1;
+}
+
+message PartsRequest {
+  QueryRequest query = 1;
+  // Make the part of a count: only the collection, the filter and the read preference of
+  // `query` are used.
+  bool count_only = 2;
+}
+
+message PartsResponse {
+  bytes parts = 1;
+  repeated PartitionGeneration generations = 2;
+}
+
+message ReplicaStatus {
+  string node = 1;
+  // The last LSN the replica reported as applied.
+  uint64 lsn = 2;
+  // For how long the master has had entries this replica has not applied; 0 if none.
+  uint64 lag_ms = 3;
+  // True while the replica has applied everything up to at most replica_lag_max behind
+  // the master and has reported within that time. ALL writes wait for in-sync replicas.
+  bool in_sync = 4;
+  // The replica's memory in bytes as it last reported it: live data, resident memory of the
+  // process, and the limit. See the fields of the same names in PartitionStatus; 0 means unknown.
+  uint64 memory_used_bytes = 5;
+  uint64 memory_process_bytes = 6;
+  uint64 memory_limit_bytes = 7;
+  // The replica's local snapshots as it last reported them. See the fields of the same names in
+  // PartitionStatus.
+  uint64 last_snapshot_unix_ms = 8;
+  string last_snapshot_error = 9;
+}
+
+message PartitionStatus {
+  uint32 partition = 1;
+  uint64 generation = 2;
+  string master = 3;
+  repeated ReplicaStatus replicas = 4;
+  uint64 master_lsn = 5;
+  // Last LSN uploaded to S3: everything up to it is in the store. 0 if nothing yet or no sink.
+  uint64 last_uploaded_lsn = 6;
+  // Why and when the generation last changed; empty/0 for a fresh node.
+  string last_change_reason = 7;
+  uint64 last_change_unix_ms = 8;
+  // How many uploads to S3 failed since this master started, and the latest
+  // error; empty if none. Uploads are retried, and never block writes.
+  uint64 upload_errors = 9;
+  string last_upload_error = 10;
+  // For a change with reason "restore": the last LSN of the history in S3 that was
+  // recovered. 0 for any other change.
+  uint64 last_change_lsn = 11;
+  // True while the master loads the partition from S3: it takes no requests yet and the
+  // health service reports NOT_SERVING.
+  bool restoring = 12;
+  // What the latest restore skipped or missed (a corrupt snapshot, a gap in the log), or
+  // why it is failing; empty if there is nothing to report.
+  string restore_note = 13;
+  // Local election view: the last held lease expired and this replica is ineligible.
+  bool waiting_for_eligible_replica = 14;
+  // The master's memory. 0 means unknown, as in a replica's local view, which has the
+  // replica's own numbers in `replicas`.
+  //
+  // Bytes the master has allocated and not freed: falls when records are deleted.
+  uint64 memory_used_bytes = 15;
+  // Resident memory of the master's process, which the system counts against the limit. It can
+  // stay high after records are deleted.
+  uint64 memory_process_bytes = 16;
+  // The most memory the master's process may use: --memory-limit-bytes, or else the memory
+  // limit of its container.
+  uint64 memory_limit_bytes = 17;
+  // True while the master is nearly full and refuses calls that add data (see the top of this
+  // file). False in a replica's local view, which does not know.
+  bool writes_refused = 18;
+  // The part of memory_used_bytes that the write log takes. It does not count towards
+  // --memory-guard-percent, and does not fall when records are deleted.
+  uint64 memory_log_bytes = 19;
+  // Set while this partition is being split, as its master sees it; not set in a replica's local
+  // view.
+  SplitStatus split = 20;
+  // The data (memory_used_bytes less memory_log_bytes) above which the master refuses new data
+  // (--memory-guard-percent). 0 if it has no guard or its memory limit is unknown, and in a
+  // replica's local view.
+  //
+  // A pod of a version that does not know this field and the next two leaves them out. So 0 slots
+  // with 0 guard bytes may mean an older version, not a partition that waits for slots. If only the
+  // partition's master is older, the pod that was asked still fills in `slots`: then slots above 0
+  // with 0 guard bytes and `cleaning` false may mean that the master does not know the two.
+  uint64 memory_guard_bytes = 21;
+  // How many of the 5040 slots the partition holds, by the slot table of the pod that was asked, so
+  // those of all partitions add up to 5040. 0 while a new partition waits for its split; 5040 on a
+  // server without a slot table.
+  uint32 slots = 22;
+  // True while the master still deletes records of slots that the partition handed over, or has
+  // unused memory to free: its memory in use is about to fall. Also true while the master cannot
+  // read the slot table that the pod that was asked has, so it does not know what it handed over.
+  // False in a replica's local view.
+  bool cleaning = 23;
+  // The master's local snapshots (--snapshot-dir), not those in S3. 0 and empty in a replica's
+  // local view, which has the replica's own in `replicas`.
+  //
+  // When the newest one was written; after a restart that of the snapshot that was loaded, until
+  // the next one. 0: there is none, the pod has no snapshot directory, or its version does not
+  // know this field.
+  uint64 last_snapshot_unix_ms = 24;
+  // Why the newest try to write one failed, at most 256 bytes; empty if it did not. The time above
+  // is then that of an older one.
+  string last_snapshot_error = 25;
+  // The part of memory_used_bytes that is freed already, but that the threads of the master keep for
+  // their next allocations. It counts towards --memory-guard-percent, is not the log's, and falls by
+  // itself some time after records are deleted. 0 may mean unknown.
+  uint64 memory_cached_bytes = 26;
+}
+
+// A part of the slots of a partition on its way to another one.
+message SplitStatus {
+  enum Step {
+    STEP_UNSPECIFIED = 0;
+    // The new partition copies the records; this one answers for all of them.
+    COPYING = 1;
+    // Writes to the moving keys wait until the slot table is replaced.
+    SWITCHING = 2;
+    // The new partition has the keys; this one deletes what it handed over.
+    CLEANING = 3;
+  }
+  Step step = 1;
+  // The partition that gets the slots.
+  uint32 to = 2;
+  // While COPYING or SWITCHING: the LSN of this partition's log up to which the new one has a copy;
+  // 0 until the full sync is loaded. The copy is complete at master_lsn, once it is loaded.
+  uint64 copied_lsn = 3;
+}
+
+message ClusterStatusResponse {
+  repeated PartitionStatus partitions = 1;
+}
+
+// ---------------------------------------------------------- replication service
+//
+// Internal: a replica node calls Stream on its master. Not for clients.
+//
+// The reply is endless. It starts with entries from `from_lsn` if the master still
+// buffers them, or else (also when `full_sync` is set, or `from_lsn` is past the master's
+// newest entry) with a full sync: SnapshotChunk messages (the snapshot, in order), then
+// SnapshotEnd, then exactly `tail_entries` log entries in Entries messages (the entries
+// the snapshot needs, in LSN order; the replica loads the snapshot and applies them as
+// one unit). After that come Entries messages with later entries, in LSN order, gapless.
+// An Entries message with no entries means "caught up" (sent when the stream first has
+// nothing more to send, and again when the master uses a newer slot table). Only a master
+// serves it; a replica answers FAILED_PRECONDITION.
+
+service Replication {
+  rpc Stream(ReplicationRequest) returns (stream ReplicationMessage);
+  // A replica tells its master how far it has applied. Sent after every batch
+  // it applies and at least every 100 ms. The master uses it for the in-sync set and to
+  // release ALL writes. Only a master serves it; a replica answers FAILED_PRECONDITION.
+  rpc ReportApplied(AppliedReport) returns (AppliedAck);
+  // Streams the records of some slots to the master of another partition: a full sync, then
+  // the log, as Stream does, but both hold only what belongs to those slots, and every
+  // collection, index definition and alias. The caller is no replica: it reports nothing, no
+  // write waits for it, and it starts again from nothing when the stream ends. Only a master
+  // serves it; a replica answers FAILED_PRECONDITION.
+  rpc CopySlots(CopySlotsRequest) returns (stream ReplicationMessage);
+  // The master that a copy of slots comes from asks the master that makes the copy how far it is,
+  // or to end it, so that the slots can change owner. A replica answers FAILED_PRECONDITION; ABORTED
+  // means that there is no such copy, or that it did not get that far in time.
+  rpc CopyStep(CopyStepRequest) returns (CopyStepReply);
+  // Asked of every pod before a split begins. That a pod answers says that its version knows
+  // splits: one that does not answers UNIMPLEMENTED, and no split begins while there is one.
+  rpc SplitCheck(SplitCheckRequest) returns (SplitCheckReply);
+}
+
+message SplitCheckRequest {
+  // The version of the caller's slot table. A pod with an older one reads the table first.
+  uint64 table_version = 1;
+}
+
+message SplitCheckReply {
+  // Whether the pod is ready: a master that is not restoring, or a replica in sync.
+  bool ready = 1;
+  // Whether it leads its partition and knows which slots that holds.
+  bool leads = 2;
+  // Whether it still has records of slots that its partition gave away.
+  bool cleaning = 3;
+  // The bytes it has allocated and not freed, without the write log and without what its threads
+  // keep of the memory that they freed; 0 if unknown.
+  uint64 data_bytes = 4;
+  // The data above which its memory guard refuses new data; 0 if it has none or the memory
+  // limit is unknown.
+  uint64 guard_bytes = 5;
+  // Whether its version saves the slot table in the S3 store, and as a master keeps the records it
+  // handed over until that is done. A version that does not leaves this false: the store gets no first
+  // table, and with S3 no split begins, while there is such a pod.
+  bool saves_table = 6;
+}
+
+message CopyStepRequest {
+  enum Step {
+    // Only answer.
+    ASK = 0;
+    // Once the copy has everything up to `lsn`, apply nothing more of it, and answer when the
+    // replicas in sync have it too.
+    END = 1;
+    // Go on after an END with the same `id`: the slots stay where they are.
+    RESUME = 2;
+    // The slots have changed owner in version `table_version` of the slot table.
+    MOVED = 3;
+  }
+  Step step = 1;
+  // The slots, and the history they are copied from: the caller's term and epoch.
+  repeated uint32 slots = 2;
+  uint64 term = 3;
+  uint64 epoch = 4;
+  uint64 lsn = 5;
+  // Names an END, so that a late RESUME does not undo another one.
+  uint64 id = 6;
+  // How long an END may take.
+  uint64 wait_ms = 7;
+  uint64 table_version = 8;
+}
+
+message CopyStepReply {
+  // The LSN of the caller's log up to which the copy has everything; 0 if there is no copy of these
+  // slots from this history yet, or if there is one and that log is empty (see `loaded`).
+  uint64 copied_lsn = 1;
+  // The id of the END that stopped the copy; 0 if none did.
+  uint64 ended = 2;
+  // Whether the pod uploads to S3 and the store has the copy: all of it after an END, else nearly.
+  bool in_store = 3;
+  // Whether the copy has loaded its full sync, so that `copied_lsn` 0 means a complete copy of an
+  // empty log. A version that does not know this field leaves it false: then only a `copied_lsn`
+  // above 0 says that the full sync is loaded.
+  bool loaded = 4;
+}
+
+message CopySlotsRequest {
+  // The slots to copy, each below 5040; at least one.
+  repeated uint32 slots = 1;
+  // As in ReplicationRequest: the copy takes Entries between the pieces of the snapshot, here only
+  // those of its slots. Entries.next_lsn is set there too, but the copy is complete only after the tail.
+  bool entries_between_shards = 2;
+}
+
+message AppliedReport {
+  // The replica's node name.
+  string node = 1;
+  // The last LSN the replica has applied (0: nothing yet).
+  uint64 applied_lsn = 2;
+  // A random id of the replica process, so replicas that share a node name are counted
+  // separately. Constant while the process runs, also across reconnects.
+  uint64 instance = 3;
+  // The term of the master the replica follows. A master of another term
+  // answers FAILED_PRECONDITION.
+  uint64 term = 4;
+  // The replica's memory in bytes, for ReplicaStatus. 0 means unknown.
+  uint64 memory_used_bytes = 5;
+  uint64 memory_process_bytes = 6;
+  uint64 memory_limit_bytes = 7;
+  // The replica's local snapshots, for ReplicaStatus.
+  uint64 last_snapshot_unix_ms = 8;
+  string last_snapshot_error = 9;
+  // Counts the reports of the replica process, from 1 and across reconnects. The master ignores a
+  // report that arrives after a newer one. 0: a replica of an older version, which does not count.
+  uint64 number = 10;
+}
+
+message AppliedAck {
+  // The master's verdict: true while this replica is in sync. Only a replica that was in sync
+  // at its last contact may campaign for the lease.
+  bool in_sync = 1;
+  // The master's term.
+  uint64 term = 2;
+  // Names the master's last lease renewal (opaque; compare it only for equality), if this
+  // replica stays in sync until the master's write window of that renewal ends even when it
+  // never reports again. Such a replica may take the lease over only if this is the last
+  // renewal the lease showed, however old the verdict is. Empty: it may not take the lease
+  // over; while the lease is live the verdict still shows it as ready for replica_lag_max.
+  string lease_renewal = 3;
+}
+
+message ReplicationRequest {
+  // The first LSN the replica needs (its last applied LSN + 1; 1 for an empty replica).
+  uint64 from_lsn = 1;
+  // Ask for a full sync even if the entries are buffered (a replica whose state is
+  // doubtful).
+  bool full_sync = 2;
+  // The term of the master the replica wants to follow. A
+  // master of another term answers FAILED_PRECONDITION. 0 for nodes without elections.
+  uint64 term = 3;
+  // The term the replica's data comes from (the master it last followed or, on a
+  // master, its own term). If it differs from the master's term the replica may hold
+  // entries the new master never had, so the master sends a full sync.
+  uint64 data_term = 4;
+  // The history id (epoch) of the data the replica holds: the epoch of the master it last
+  // followed. If it differs from the master's epoch the master sends a full sync, because
+  // the same LSNs may then mean other entries (a master that restarted with another history).
+  // 0 for a replica that holds nothing yet.
+  uint64 epoch = 5;
+  // The replica takes Entries between the pieces of a snapshot. The master then sends the entries
+  // up to the LSN of each shard before that shard, after a piece that ends the shard before; the
+  // tail holds only those after the last shard. Without it (a replica of an older version) every
+  // entry since the start of the snapshot is in the tail, as an older master sends them anyway.
+  bool entries_between_shards = 6;
+}
+
+message ReplicationMessage {
+  oneof message {
+    SnapshotChunk snapshot_chunk = 1;
+    SnapshotEnd snapshot_end = 2;
+    Entries entries = 3;
+  }
+  // The term of the master that sent this message; a replica ignores a stream whose term
+  // is not the one it asked for.
+  uint64 term = 4;
+  // The history id of the master that sent this message; a replica stores it with the data
+  // it applies, and offers it on its next request.
+  uint64 epoch = 5;
+  // The version of the slot table the master uses; 0 without one. A replica with an older table
+  // reads the newer one before it applies this message.
+  uint64 table_version = 6;
+  // The master's clock in milliseconds since the Unix epoch, read some time before: every change
+  // made before that time is in this message or an earlier one of the stream. A replica removes only
+  // records that are due at this time. 1 until the first reading; 0 from a master of an older
+  // version, whose replica goes by its own clock. A message without content tells the time, and
+  // nothing else unless it names a renewal.
+  uint64 clock_ms = 7;
+  // Names a lease renewal of the master, like `AppliedAck.lease_renewal`, so that the replica reports
+  // at once and soon has a verdict that names it. It is no verdict itself. Told once for each
+  // renewal, only in a message without content; empty in every other one, from a master without a
+  // lease or of an older version, and to a copy of slots.
+  string lease_renewal = 8;
+}
+
+// A piece of the snapshot, at most 1 MiB.
+message SnapshotChunk {
+  bytes data = 1;
+  // The master's data is marked as a copy of slots that may lag: a replica keeps the records that
+  // are due while it loads the snapshot. The mark itself may come after them.
+  bool copy = 2;
+}
+
+message SnapshotEnd {
+  // How many log entries follow in Entries messages before the live stream; those that came
+  // between the pieces do not count. In a CopySlots
+  // stream some of them are left out: there the tail ends where Entries.next_lsn says so.
+  uint64 tail_entries = 1;
+  // The LSN of the next entry after the snapshot and its tail.
+  uint64 next_lsn = 2;
+}
+
+// Log entries in the library's encoded form (rations::log::LogEntry::encode).
+message Entries {
+  repeated bytes entries = 1;
+  // Set in a CopySlots stream only: the LSN after the last entry this message covers. The
+  // entries up to it that are not here are of other slots.
+  uint64 next_lsn = 2;
+}
+
+// Registered only by the local playground deployment. Requests address one pod and term.
+service PlaygroundIsolation {
+  rpc PrepareReplica(IsolationTarget) returns (IsolationResult);
+  rpc IsolateMaster(IsolationTarget) returns (IsolationResult);
+}
+message IsolationTarget {
+  string node = 1;
+  uint64 term = 2;
+}
+message IsolationResult {}

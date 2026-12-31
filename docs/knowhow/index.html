@@ -1,0 +1,1027 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rations internals: how the engine works</title>
+<link rel="icon" href="data:,">
+<style>
+/* Self-contained: no build step, no network. Facts come from crates/rations/src (shard.rs, dict.rs,
+   collection.rs, lock.rs, query/, snapshot.rs, log.rs), crates/rations-server/src and docs/SPEC.md.
+   The models below run the same algorithms in JavaScript on tiny data; they are not the engine. */
+:root {
+  --bg: #f3f4f9; --card: #fff; --text: #1a2033; --muted: #5f6a80; --border: #dde1ea;
+  --accent: #4f46e5; --accent-soft: #eceafd; --accent-2: #7c3aed;
+  --ok: #197c49; --ok-bg: #e6f6ed; --warn: #a15c00; --warn-bg: #fff3dc; --bad: #b42318; --bad-bg: #fdecea;
+  --master: #5b3fd0; --master-bg: #efeaff; --replica: #0b6e99; --replica-bg: #e1f3fb;
+  --side-bg: #12172b; --side-text: #c4cade; --side-muted: #7f89a8;
+  --bit-on: #4f46e5; --bit-off: #e3e6ef; --code-bg: #f0f1f7; --kw: #7c3aed; --ty: #0b6e99; --cm: #6b7280;
+  --shadow: 0 1px 2px rgba(16,24,40,.05), 0 4px 14px rgba(16,24,40,.04);
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #0e1118; --card: #181d28; --text: #e6e9f0; --muted: #98a2b3; --border: #2b3345;
+    --accent: #8b87ff; --accent-soft: #25235a; --accent-2: #b08bff; --ok: #5fd493; --ok-bg: #14301f; --warn: #f5c542; --warn-bg: #3a2e0a; --bad: #ff7b72; --bad-bg: #3a1c1c;
+    --master: #b7a4ff; --master-bg: #2a2150; --replica: #7cc7e8; --replica-bg: #0f2a38; --side-bg: #0a0d16; --bit-on: #8b87ff; --bit-off: #2b3345; --code-bg: #10131c; --kw: #c4a6ff; --ty: #7cc7e8; --cm: #8a93a6; --shadow: none; }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--text); background: var(--bg); }
+code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .9em; }
+code { background: var(--code-bg); padding: .05em .35em; border-radius: 4px; }
+pre { background: var(--code-bg); padding: .7rem .9rem; border-radius: 8px; overflow: auto; margin: .5rem 0; line-height: 1.45; }
+pre code { background: none; padding: 0; }
+.kw { color: var(--kw); } .ty { color: var(--ty); } .cm { color: var(--cm); font-style: italic; }
+a { color: var(--accent); }
+.app { display: grid; grid-template-columns: 260px 1fr; min-height: 100%; }
+.sidebar { background: var(--side-bg); color: var(--side-text); padding: 1.1rem .9rem; position: sticky; top: 0; height: 100vh; overflow: auto; }
+.brand { display: flex; align-items: center; gap: .7rem; margin-bottom: 1.2rem; }
+.logo { width: 36px; height: 36px; border-radius: 10px; background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: #fff; display: grid; place-items: center; font-weight: 700; }
+.brand h1 { font-size: 1.05rem; margin: 0; color: #fff; } .brand small { color: var(--side-muted); display: block; font-size: .78rem; }
+.nav button { display: flex; gap: .6rem; align-items: center; width: 100%; text-align: left; background: none; border: 0; color: var(--side-text); padding: .5rem .6rem; border-radius: 8px; cursor: pointer; font: inherit; }
+.nav button:hover { background: rgba(255,255,255,.07); } .nav button.active { background: var(--accent); color: #fff; }
+.nav button .n { width: 22px; height: 22px; border-radius: 6px; background: rgba(255,255,255,.12); display: grid; place-items: center; font-size: .75rem; font-weight: 600; flex: none; }
+.nav small { display: block; font-size: .72rem; opacity: .75; }
+.nav .group { font-size: .7rem; text-transform: uppercase; letter-spacing: .08em; color: var(--side-muted); margin: .9rem .6rem .3rem; }
+.side-foot { margin-top: 1.5rem; font-size: .76rem; color: var(--side-muted); line-height: 1.45; }
+main { padding: 1.4rem 2rem 4rem; max-width: 1280px; }
+section.page { display: none; } section.page.active { display: block; }
+h2 { margin: 0 0 .25rem; font-size: 1.5rem; }
+.lead { color: var(--muted); margin: 0 0 1.2rem; max-width: 80ch; }
+h3 { margin: 1.4rem 0 .5rem; font-size: 1.08rem; } h4 { margin: .8rem 0 .3rem; font-size: .95rem; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 1rem 1.1rem; box-shadow: var(--shadow); margin-bottom: 1rem; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; } .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem; }
+.g21 { display: grid; grid-template-columns: 2fr 1fr; gap: 1rem; } .g12 { display: grid; grid-template-columns: 1fr 2fr; gap: 1rem; }
+@media (max-width: 1000px) { .grid2, .grid3, .g21, .g12 { grid-template-columns: 1fr; } .app { grid-template-columns: 1fr; } .sidebar { position: static; height: auto; } }
+.row { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; }
+label.f { display: flex; flex-direction: column; gap: .2rem; font-size: .8rem; color: var(--muted); }
+input[type=text], input[type=number], select, textarea { font: inherit; color: var(--text); background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: .4rem .55rem; }
+input[type=text].wide { width: 100%; } input[type=range] { width: 160px; }
+button.btn { font: inherit; background: var(--accent); color: #fff; border: 0; border-radius: 8px; padding: .45rem .9rem; cursor: pointer; }
+button.btn.ghost { background: var(--accent-soft); color: var(--accent); }
+button.chip { font: inherit; font-size: .82rem; border: 1px solid var(--border); background: var(--card); color: var(--text); border-radius: 999px; padding: .2rem .7rem; cursor: pointer; } button.chip:hover { border-color: var(--accent); }
+.pill { display: inline-block; font-size: .74rem; padding: .08rem .5rem; border-radius: 999px; font-weight: 600; }
+.pill.ok { color: var(--ok); background: var(--ok-bg); } .pill.warn { color: var(--warn); background: var(--warn-bg); } .pill.bad { color: var(--bad); background: var(--bad-bg); } .pill.acc { color: var(--accent); background: var(--accent-soft); }
+.pill.master { color: var(--master); background: var(--master-bg); } .pill.replica { color: var(--replica); background: var(--replica-bg); }
+table { border-collapse: collapse; width: 100%; font-size: .88rem; } th, td { text-align: left; padding: .3rem .5rem; border-bottom: 1px solid var(--border); vertical-align: top; } th { color: var(--muted); font-weight: 600; font-size: .78rem; }
+.muted { color: var(--muted); } .small { font-size: .84rem; } .err { color: var(--bad); }
+.steps { counter-reset: s; list-style: none; padding: 0; margin: 0; }
+.steps li { position: relative; padding: .35rem 0 .35rem 2.2rem; border-left: 2px solid var(--border); margin-left: .8rem; }
+.steps li::before { counter-increment: s; content: counter(s); position: absolute; left: -.85rem; top: .4rem; width: 1.6rem; height: 1.6rem; border-radius: 50%; background: var(--accent); color: #fff; display: grid; place-items: center; font-size: .75rem; font-weight: 700; }
+.bits { display: inline-flex; gap: 2px; flex-wrap: wrap; vertical-align: middle; }
+.bit { width: 15px; height: 15px; border-radius: 3px; background: var(--bit-off); display: inline-grid; place-items: center; font-size: .58rem; color: transparent; }
+.bit.on { background: var(--bit-on); color: #fff; }
+.struct { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .84rem; line-height: 1.5; }
+.struct .ln { padding: .05rem .4rem; border-radius: 5px; cursor: pointer; white-space: pre; }
+.struct .ln:hover { background: var(--accent-soft); } .struct .ln.sel { background: var(--accent-soft); outline: 1px solid var(--accent); }
+.node { display: inline-block; border: 1px solid var(--border); border-radius: 8px; padding: .12rem .5rem; margin: .12rem; background: var(--card); font-size: .88rem; }
+.node.op { background: var(--accent-soft); color: var(--accent); font-weight: 600; } .node.err { background: var(--bad-bg); color: var(--bad); }
+.shard { border: 1px dashed var(--border); border-radius: 10px; padding: .6rem .8rem; } .shard h4 { margin: 0 0 .4rem; font-size: .9rem; }
+.flow { display: flex; gap: .4rem; flex-wrap: wrap; } .flow .stage { flex: 1 1 200px; border: 1px solid var(--border); border-radius: 10px; padding: .55rem .7rem; background: var(--card); min-width: 180px; } .flow .stage h4 { margin: 0 0 .3rem; font-size: .85rem; color: var(--accent); }
+.pods { display: flex; gap: .4rem; flex-wrap: wrap; } .pod { border: 2px solid var(--border); border-radius: 10px; padding: .35rem .5rem; min-width: 86px; cursor: pointer; font-size: .8rem; background: var(--card); text-align: center; }
+.pod.master { border-color: var(--master); background: var(--master-bg); } .pod.replica { border-color: var(--replica); background: var(--replica-bg); } .pod.down { border-color: var(--bad); background: var(--bad-bg); opacity: .8; }
+.part { border: 1px solid var(--border); border-radius: 12px; padding: .6rem .8rem; background: var(--card); } .part.hot { border-color: var(--accent); } .part h4 { margin: 0 0 .4rem; font-size: .9rem; display: flex; justify-content: space-between; }
+.parts { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: .7rem; }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: .15rem .8rem; font-size: .88rem; } .kv dt { color: var(--muted); } .kv dd { margin: 0; }
+.note { border-left: 3px solid var(--accent); padding: .3rem .8rem; background: var(--accent-soft); border-radius: 0 8px 8px 0; margin: .6rem 0; font-size: .88rem; }
+details summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+.cell-row { display: flex; align-items: center; gap: .5rem; padding: .1rem 0; font-size: .82rem; } .cell-row .v { min-width: 110px; } .cell-row .c { color: var(--muted); min-width: 60px; }
+.mark { background: #ffe27a; color: #1a2033; border-radius: 3px; padding: 0 .1em; }
+.lane { display: grid; grid-template-columns: 90px 1fr; gap: .3rem .6rem; font-size: .82rem; align-items: center; }
+.lane .bar { height: 18px; border-radius: 4px; background: var(--accent-soft); position: relative; }
+.lane .seg { position: absolute; top: 0; height: 100%; border-radius: 4px; font-size: .68rem; color: #fff; padding: 0 .3rem; white-space: nowrap; overflow: hidden; }
+.seg.w { background: var(--master); } .seg.r { background: var(--replica); } .seg.s { background: var(--warn); } .seg.wait { background: transparent; border: 1px dashed var(--muted); color: var(--muted); }
+.hist { display: flex; align-items: flex-end; gap: 4px; height: 90px; }
+.hist div { flex: 1; background: var(--accent); border-radius: 3px 3px 0 0; min-height: 2px; position: relative; }
+.hist div span { position: absolute; top: -1.1rem; left: 0; right: 0; text-align: center; font-size: .7rem; color: var(--muted); }
+.bitrow { font-family: ui-monospace, Menlo, monospace; font-size: .8rem; letter-spacing: .04em; word-break: break-all; }
+.bitrow b { color: var(--accent); } .bitrow i { color: var(--warn); font-style: normal; } .bitrow u { color: var(--ok); text-decoration: none; }
+.timeline { position: relative; height: 70px; border-bottom: 2px solid var(--border); margin: 1rem 0 .3rem; }
+.timeline .rec { position: absolute; top: 0; height: 16px; border-radius: 4px; background: var(--accent); font-size: .68rem; color: #fff; padding: 0 .4rem; white-space: nowrap; }
+.timeline .rec.gone { background: var(--bit-off); color: var(--muted); } .timeline .now { position: absolute; top: -6px; bottom: -8px; width: 2px; background: var(--bad); }
+.snap { display: grid; gap: .3rem; } .snap .blk { border: 1px solid var(--border); border-radius: 8px; padding: .4rem .7rem; cursor: pointer; background: var(--card); } .snap .blk.sel { border-color: var(--accent); background: var(--accent-soft); } .snap .blk .mono { color: var(--muted); font-size: .78rem; }
+</style>
+</head>
+<body>
+<div class="app">
+<aside class="sidebar">
+  <div class="brand"><span class="logo">R</span><div><h1>Rations internals</h1><small>how the engine works</small></div></div>
+  <nav class="nav" id="nav">
+    <div class="group">Structure</div>
+    <button data-page="arch" class="active"><span class="n">1</span><span>Data structures<small>Database → Collection → Shard → Dict</small></span></button>
+    <button data-page="shard"><span class="n">2</span><span>Sharding<small>key hash, shard count, two levels</small></span></button>
+    <button data-page="memory"><span class="n">3</span><span>Memory layout<small>interning, RecordSet, bytes per record</small></span></button>
+    <div class="group">Algorithms</div>
+    <button data-page="write"><span class="n">4</span><span>Write path<small>Shard::write, acquire, release, undo</small></span></button>
+    <button data-page="read"><span class="n">5</span><span>Read path<small>filter → bitmaps, sort, score, page</small></span></button>
+    <button data-page="numeric"><span class="n">6</span><span>Numeric ranges<small>order key, 3-level buckets</small></span></button>
+    <button data-page="agg"><span class="n">7</span><span>Aggregation<small>partials, ExactSum, merge</small></span></button>
+    <button data-page="lock"><span class="n">8</span><span>Locks and concurrency<small>gate, tickets, snapshots</small></span></button>
+    <button data-page="expiry"><span class="n">9</span><span>Expiry, log, snapshot<small>queue, LSN, file format</small></span></button>
+    <div class="group">Cluster</div>
+    <button data-page="cluster"><span class="n">10</span><span>Server and cluster<small>slots, router, replication, election</small></span></button>
+  </nav>
+  <div class="side-foot">Sources: <code>crates/rations/src</code> (<code>shard.rs</code>, <code>dict.rs</code>, <code>collection.rs</code>, <code>lock.rs</code>, <code>query/</code>, <code>snapshot.rs</code>, <code>log.rs</code>), <code>crates/rations-server/src</code>, <code>docs/SPEC.md</code>, <code>docs/BENCHMARKS.md</code>. The interactive models run the same algorithms in JavaScript on a few records.</div>
+</aside>
+
+<main>
+<!-- ================================================================ 1. STRUCTURES -->
+<section class="page active" id="page-arch">
+  <h2>Data structures</h2>
+  <p class="lead">One engine, two layers. The <b>engine layer</b> (<code>engine::Rations</code>, <code>hash/</code>, <code>registry.rs</code>) maps hashes and index definitions onto the <b>storage layer</b>: a <code>Database</code> of <code>Collection</code>s, each split into <code>Shard</code>s that own both the records and the inverted index over exactly those records. Click a line of the struct listing for what it holds and why.</p>
+  <div class="g21">
+    <div class="card struct" id="structs"></div>
+    <div class="card" id="struct-detail"></div>
+  </div>
+  <h3>How a hash lands in these structures</h3>
+  <div class="grid2">
+    <div class="card small">
+      <ul>
+        <li>An <code>IndexDefinition</code> (name, prefixes, fields, filter) becomes a <code>Collection</code> whose <code>Schema</code> has one indexed field per definition field: <code>text</code> → <code>Tag{words, stem/analyzer}</code>, <code>tag</code> → <code>Tag{separator, case_sensitive…}</code>, <code>numeric</code> → <code>Numeric</code>. The definition itself is a record in the reserved registry collection (<code>__…</code>).</li>
+        <li><code>hash_set(key, fields)</code> finds every index whose prefix and <code>filter</code> admit the key, and writes the hash as a record into <b>each</b> of their collections: one copy per index. Fields the schema does not name are stored as plain values and returned, never indexed.</li>
+        <li>A hash no index admits goes to one <b>plain collection</b> as a single blob of its fields (no dictionaries, no bitmaps).</li>
+        <li><code>create_index</code> moves (or copies, if another index holds them) the admitted hashes into the new collection; <code>drop_index</code> gives them back or deletes them. The server serialises these against hash writes with a lock.</li>
+      </ul>
+    </div>
+    <div class="card small">
+      <h4 style="margin-top:0">Invariants the structures carry</h4>
+      <ul>
+        <li><code>EntryRef.count == records.len()</code> for every dictionary entry and is never zero: an entry is freed the moment its last holder releases it, so <b>no dictionary ever holds a value that nothing refers to</b>.</li>
+        <li><code>live</code> is exactly the set of occupied <code>records[]</code> slots; <code>present[f]</code> ⊆ <code>live</code> for every field.</li>
+        <li><code>RecordSet</code> is <code>One(u32)</code> for exactly one id and <code>Many(RoaringBitmap)</code> for 0 or ≥ 2; never a bitmap holding a single id.</li>
+        <li>A <code>Record.fields</code> slice is sorted by <code>FieldId</code>, each field at most once.</li>
+        <li>A <code>ValueId</code> is meaningful only while a record refers to it: ids are reused, so after free the same id may name another value.</li>
+        <li><code>epoch</code> moves on every public write entry point and never on a read.</li>
+      </ul>
+      <p class="muted"><code>Shard::check_invariants</code> verifies these in tests, and property tests (<code>proptest</code>) drive random batches through them.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================ 2. SHARDING -->
+<section class="page" id="page-shard">
+  <h2>Sharding</h2>
+  <p class="lead">There are two independent levels. Inside a process, a <b>collection</b> splits its records over N <b>shards</b> by a keyed hash of the key (<code>collection::shard_of</code>). In a cluster, a key belongs to one of 5040 <b>slots</b> by <code>crc32(key) mod 5040</code>, and a slot table says which <b>partition</b> (StatefulSet) holds it. Both are computed from the key alone, so any node can route without asking anyone.</p>
+
+  <div class="card">
+    <h3 style="margin-top:0">Level 1: <code>shard_of(seed, shards, key)</code>, ported bit for bit</h3>
+    <div class="row">
+      <label class="f">key <input type="text" id="s-key" value="item:1"></label>
+      <label class="f">seed (u64, random per collection, saved in snapshots) <input type="text" id="s-seed" value="0x1234567890abcdef" style="width:220px"></label>
+      <label class="f">shards (default 2 × CPUs) <input type="number" id="s-n" value="16" min="1" max="4096" style="width:80px"></label>
+    </div>
+    <div class="g12" style="margin-top:.7rem">
+      <pre><code><span class="kw">const</span> K: <span class="ty">u64</span> = <span class="ty">0x9E37_79B9_7F4A_7C15</span>;
+h = seed ^ (len <span class="kw">as</span> u64).wrapping_mul(K);
+<span class="kw">for</span> chunk <span class="kw">in</span> bytes.chunks_exact(8) {        <span class="cm">// little-endian u64 words</span>
+    h = (h ^ word).wrapping_mul(K).rotate_left(29);
+}
+<span class="kw">if</span> rest != [] { zero-pad to 8; same step }
+<span class="cm">// splitmix64 finaliser: every output bit depends on every input bit</span>
+h = (h ^ (h &gt;&gt; 30)).wrapping_mul(<span class="ty">0xBF58_476D_1CE4_E5B9</span>);
+h = (h ^ (h &gt;&gt; 27)).wrapping_mul(<span class="ty">0x94D0_49BB_1331_11EB</span>);
+h ^= h &gt;&gt; 31;
+shard = h % shards</code></pre>
+      <div><ol class="steps small" id="s-steps"></ol></div>
+    </div>
+    <div class="note">The seed is random per collection and <b>not secret</b>: it is written to every snapshot so that <code>Database::restore</code> can tell which shard of a snapshotted collection any key belonged to, even a key never stored. Whoever reads a snapshot can craft keys that share a shard (slower, never wrong). The hash is not a cryptographic PRF.</div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <h3 style="margin-top:0">Distribution of sample keys</h3>
+      <div class="row"><label class="f">keys <code>item:0…N</code>, N = <input type="number" id="s-count" value="2000" min="1" max="200000" style="width:90px"></label></div>
+      <div class="hist" id="s-hist" style="margin-top:1.4rem"></div>
+      <p class="small muted" id="s-hist-note"></p>
+    </div>
+    <div class="card small">
+      <h3 style="margin-top:0">What the shard count changes</h3>
+      <ul>
+        <li><b>Write parallelism.</b> Each shard sits behind its own <code>ShardLock</code> (a task-fair <code>parking_lot::RwLock</code> plus a gate, section 8). Writes to different shards never wait for each other; a single-record write locks exactly one shard.</li>
+        <li><b>Read fan-out.</b> A query runs <code>shards.par_iter()</code> on rayon's pool: every shard evaluates the filter under its read lock in parallel, and the collection merges. More shards: more parallel work per query, but also more per-shard overhead (each shard keeps its own dictionaries, so a value repeated across shards is stored once <i>per shard</i>).</li>
+        <li><b>Sorted pages.</b> Each shard supplies up to <code>offset + limit</code> candidates, so a deep page over 16 shards picks 16 × (offset + limit) candidates before the k-way merge (section 5).</li>
+        <li><b>Snapshots.</b> Written one shard at a time under that shard's read lock, so a write pauses for one shard's worth of serialisation at a time.</li>
+        <li>The count is fixed per database (<code>Config::shards_per_collection</code>) and stored with the seed in snapshots; the restore path re-shards keys if a snapshot was taken with another count.</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3 style="margin-top:0">Level 2: slots and partitions (server)</h3>
+    <div class="row">
+      <label class="f">key <input type="text" id="s-ckey" value="item:1"></label>
+      <label class="f">partitions P <input type="number" id="s-p" value="3" min="1" max="5040" style="width:80px"></label>
+    </div>
+    <dl class="kv" id="s-cout" style="margin-top:.6rem"></dl>
+    <p class="small">Each partition is a StatefulSet of R pods holding the partition's full data, so inside a pod the partition's records are again split into shards by level 1. <code>SLOTS = 5040 = 2⁴·3²·5·7</code> divides evenly by 1 to 10, 12, 14, 15, 16, 18, 20, 21, 24 …; for such P the first table (<code>slot s → s mod P</code>) equals <code>crc32(key) mod P</code>, so data from a server without a slot table lands in the same partition. For any other P, the table is the only source of truth and such data is refused with the reason. P is at most 5040 and partitions are never removed.</p>
+  </div>
+</section>
+
+<!-- ================================================================ 3. MEMORY -->
+<section class="page" id="page-memory">
+  <h2>Memory layout</h2>
+  <p class="lead">Everything is interned. A record is a key plus a sorted slice of <code>(FieldId, ValueId)</code> pairs, 8 bytes per field. Values live once per shard per field in a slab, with a reference count and the set of records that hold them. Field names live once per database. Numbers are 8-byte <code>f64</code>s with a total order. Nothing is ever scanned to reclaim memory: the reference count that reaches zero frees the entry on the spot.</p>
+  <div class="grid2">
+    <div class="card small">
+      <h3 style="margin-top:0">Per record</h3>
+      <pre><code><span class="kw">struct</span> <span class="ty">Record</span> {
+    key:    <span class="ty">Arc&lt;str&gt;</span>,               <span class="cm">// shared with the `keys` map</span>
+    fields: <span class="ty">Box&lt;[(FieldId, ValueId)]&gt;</span>, <span class="cm">// 2 × u32 per field, sorted by FieldId</span>
+}
+<span class="cm">// in Shard:</span>
+keys:    <span class="ty">HashMap&lt;Arc&lt;str&gt;, RecordId&gt;</span>   <span class="cm">// key → slot</span>
+records: <span class="ty">Vec&lt;Option&lt;Record&gt;&gt;</span>          <span class="cm">// slot = RecordId.0; None = vacant</span>
+free:    <span class="ty">Vec&lt;u32&gt;</span>                     <span class="cm">// vacant slots, reused LIFO (`free.last()`)</span>
+live:    <span class="ty">RoaringBitmap</span>                <span class="cm">// occupied slots: the universe for NOT and *</span></code></pre>
+      <p>Record ids are per shard, <code>u32</code>, dense and reused, which is what makes roaring bitmaps compact: a shard with a million records uses ids 0…10⁶, whatever the keys look like. A shard refuses a write with <code>DictionaryFull("records")</code> if the id space ends (2³² slots).</p>
+      <h3>Per distinct value, per field, per shard</h3>
+      <pre><code><span class="kw">struct</span> <span class="ty">Core</span>&lt;K, P&gt; {                   <span class="cm">// TextDict: K = Arc&lt;[u8]&gt;, P = RecordSet</span>
+    slab:     <span class="ty">Vec&lt;Option&lt;Entry&lt;K,P&gt;&gt;&gt;</span>, <span class="cm">// NumericDict: K = Number (f64)</span>
+    free:     <span class="ty">Vec&lt;u32&gt;</span>,                <span class="cm">// PlainValues: K = Arc&lt;[u8]&gt;, P = ()</span>
+    by_value: <span class="ty">BTreeMap&lt;K, ValueId&gt;</span>,   <span class="cm">// ordered: prefix scans, ranges, sorts</span>
+}
+<span class="kw">struct</span> <span class="ty">Entry</span>&lt;K, P&gt; { value: K, count: <span class="ty">u64</span>, payload: P }
+<span class="kw">enum</span> <span class="ty">RecordSet</span> { One(<span class="ty">u32</span>), Many(<span class="ty">RoaringBitmap</span>) }  <span class="cm">// Many: 0 or ≥ 2 ids</span></code></pre>
+      <p>The slab keeps its peak size (freed slots wait on the free list) rather than shrinking. <code>by_value</code> is the ordered index that <code>Eq</code> lookups, prefix scans (<code>BTreeMap::range</code> on the prefix), numeric ranges and sorts walk.</p>
+    </div>
+    <div class="card small">
+      <h3 style="margin-top:0">Why <code>RecordSet::One</code> exists</h3>
+      <p>A <code>RoaringBitmap</code> holding a single id costs about <b>190 bytes</b> of heap, more than most values. High-cardinality fields (ids, timestamps, titles) have mostly values held by exactly one record, so the single id is stored inline and the set only becomes a bitmap on the second holder, and goes back to <code>One</code> when it drops to one.</p>
+      <h3>What a text field stores</h3>
+      <p>A <code>text</code> field (schema <code>Tag{words: true}</code>) keeps <b>two</b> dictionaries: <code>FieldIndex.dict</code> holds the whole stored value (so <code>get</code>, sorts and groups return it) and <code>TagIndex.tokens</code> holds every word and <code>+stem</code> term with the records holding it. A <code>tag</code> field does the same with its separated tokens; a case-sensitive whole-value tag shares one dictionary for both. <code>TagIndex.length</code> keeps the total word count of the stored values for BM25's average length, updated on add and remove, never recomputed.</p>
+      <h3>Field names</h3>
+      <p><code>FieldNames</code> is one <code>RwLock</code>'d interner per database: name → <code>FieldId(u32)</code>, capped at <code>max_field_names</code> (65,536 by default) and <b>never reclaimed</b>. A write that needs a new name past the cap fails with <code>TooManyFields</code> and changes nothing. Names are interned only once a write can no longer fail (section 4), so a rejected write adds no name.</p>
+      <h3>Measured (<code>docs/BENCHMARKS.md</code>, 1 M records)</h3>
+      <table>
+        <tr><th>Data</th><th style="text-align:right">bytes / record</th><th style="text-align:right">raw</th></tr>
+        <tr><td>2 fields unique per record, other text values nearly all distinct</td><td style="text-align:right">1,438</td><td style="text-align:right">71</td></tr>
+        <tr><td>2 unique fields, 100 values in the other text fields</td><td style="text-align:right">894</td><td style="text-align:right">71</td></tr>
+        <tr><td>no unique field, 100 values per field</td><td style="text-align:right">197</td><td style="text-align:right">66</td></tr>
+        <tr><td>no unique field, 5 values per field</td><td style="text-align:right">179</td><td style="text-align:right">64</td></tr>
+      </table>
+      <p class="muted">A <code>text</code> field matched by words costs about 626 bytes per record at 8 words per value, against 440 for a plain one. Each unique field adds a few hundred bytes: its own slab entry, <code>by_value</code> node and <code>RecordSet</code>.</p>
+    </div>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0">Rough estimator</h3>
+    <p class="small muted">A linear model fitted to the four benchmark rows above and the text-field measurement; use it for orders of magnitude only.</p>
+    <div class="row">
+      <label class="f">records <input type="number" id="m-n" value="1000000" style="width:120px"></label>
+      <label class="f">fields unique per record <input type="number" id="m-u" value="1" min="0" style="width:80px"></label>
+      <label class="f">low-cardinality fields <input type="number" id="m-l" value="3" min="0" style="width:80px"></label>
+      <label class="f">text fields matched by words (~8 words) <input type="number" id="m-t" value="1" min="0" style="width:80px"></label>
+    </div>
+    <dl class="kv" id="m-out" style="margin-top:.6rem"></dl>
+  </div>
+</section>
+
+<!-- ================================================================ 4. WRITE PATH -->
+<section class="page" id="page-write">
+  <h2>Write path: <code>Shard::write</code></h2>
+  <p class="lead">A write is <b>prepare</b> (parse numbers, look up field ids, nothing mutated), then under the shard's write lock <b>acquire</b> every new value, and only once nothing can fail any more, intern new names, <b>release</b> the old values and commit the record. A failure at any point calls <code>undo</code>, which releases what was acquired in reverse order, so the shard is unchanged. The simulation below runs the same algorithm on the structures of section 1.</p>
+  <div class="grid2">
+    <div class="card">
+      <h3 style="margin-top:0">Write</h3>
+      <p class="small muted">Index <code>shop</code>, prefix <code>item:</code>: <code>title</code> text (english), <code>cat</code>, <code>brand</code> tags, <code>price</code> numeric. Extra fields are stored plain.</p>
+      <div class="row">
+        <label class="f">key <input type="text" id="w-key" value="item:2"></label>
+        <label class="f">title <input type="text" id="w-title" value="blue running shoes"></label>
+      </div>
+      <div class="row" style="margin-top:.4rem">
+        <label class="f">cat <input type="text" id="w-cat" value="shoes,sale"></label>
+        <label class="f">brand <input type="text" id="w-brand" value="adidas"></label>
+        <label class="f">price <input type="text" id="w-price" value="25"></label>
+        <label class="f">extra (plain) <input type="text" id="w-extra" value="" placeholder="name=value"></label>
+      </div>
+      <div class="row" style="margin-top:.4rem">
+        <label class="f">shards <input type="number" id="w-shards" value="2" min="1" max="4" style="width:60px"></label>
+        <button class="btn" id="w-go">insert (replace)</button>
+        <button class="btn ghost" id="w-del">delete key</button>
+        <button class="btn ghost" id="w-reset">reset</button>
+      </div>
+      <div id="w-error" class="err small" style="margin-top:.4rem"></div>
+    </div>
+    <div class="card"><h3 style="margin-top:0">Trace</h3><ol class="steps small" id="w-steps"></ol></div>
+  </div>
+  <h3>Shard state</h3>
+  <div id="w-shards-view" class="grid2"></div>
+  <div class="grid2">
+    <div class="card small">
+      <h3 style="margin-top:0">The algorithm (as in <code>shard.rs</code>)</h3>
+      <pre><code><span class="kw">fn</span> write(key, sets: Prepared, removes, replace) {
+  rid = keys.get(key) <span class="kw">or</span> next_id()        <span class="cm">// free.last() or records.len(); not consumed yet</span>
+  old = records[rid].fields                   <span class="cm">// [] for a new record</span>
+  <span class="cm">// target layout: field → Keep(old ValueId) | Set(new value)</span>
+  <span class="kw">if</span> !replace { keep every old field not in removes }
+  <span class="kw">for</span> (f, val) <span class="kw">in</span> sets.known {               <span class="cm">// names that already have an id</span>
+      same_value(f, old[f], val) ? Keep(old[f]) : Set(val)
+  }
+  <span class="cm">// 1. acquire new values first (dict.add: count += 1, RecordSet.insert)</span>
+  <span class="kw">for</span> Set(val) { id = acquire(f, val, rid)?  <span class="cm">// on Err: undo(added), return</span> }
+  <span class="cm">// 2. plain values of brand-new names, then intern the names: nothing below fails</span>
+  plain.add(bytes)…; names.intern_all(new_names)?
+  <span class="cm">// 3. release old values this record no longer holds (count -= 1, free at 0)</span>
+  <span class="kw">for</span> (f, v) <span class="kw">in</span> old <span class="kw">if</span> !fields.contains((f, v)) { release(f, v, rid, keep) }
+  <span class="cm">// 4. presence bitmaps, record slot, keys, live, expiry</span>
+  present[f].insert(rid) <span class="kw">for</span> f <span class="kw">in</span> fields
+  records[rid] = Record { key, fields }; keys.insert; live.insert; free.pop() <span class="kw">if</span> new
+  <span class="kw">if</span> replace { clear_expiry(rid) }           <span class="cm">// a plain write clears the TTL</span>
+}</code></pre>
+    </div>
+    <div class="card small">
+      <h3 style="margin-top:0">Details that matter</h3>
+      <ul>
+        <li><b>Unchanged values are kept, not re-acquired.</b> <code>same_value</code> compares the new bytes (or parsed <code>Number</code>) with the stored entry, so overwriting a record with the same value touches no bitmap.</li>
+        <li><b>Acquire before release.</b> During an update a record may briefly hold two values of one field. The numeric buckets count such surplus holds (<code>Buckets.extra</code>) so releasing the old value does not drop the record from a bucket the new value also lies in.</li>
+        <li><b>Tag tokens are all-or-nothing.</b> <code>TagIndex::add_tokens</code> adds each token's bitmap entry; on a failure it removes the ones it added. <code>remove(value, keep)</code> skips tokens the record's other value of the field still has.</li>
+        <li><b>Undo order.</b> Newest first, so reused ids go back on the free lists in their old order; slots a failed write created stay vacant.</li>
+        <li><b>Only the shard's lock.</b> Field-name interning takes the database-wide <code>FieldNames</code> lock briefly; with the log on, the LSN is taken under one lock shared by all shards while the shard lock is still held, so entries of one key are in applied order.</li>
+        <li><b>Bulk load.</b> <code>insert_batch</code> spreads a batch over shards in parallel, taking each shard's lock once per chunk; into an empty shard, <code>bulk_build</code> sorts and pushes ids in ascending order (<code>RecordSet::push</code>, <code>try_push</code>) and builds the dictionaries directly.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================ 5. READ PATH -->
+<section class="page" id="page-read">
+  <h2>Read path: <code>Collection::query</code></h2>
+  <p class="lead">A query is a <code>Filter</code> tree plus sort, group, paging and projection. Every shard turns the tree into one <code>RoaringBitmap</code> under its read lock, in parallel; due and leaving records are subtracted; then the shard sorts, groups or scores its matches, and the collection merges after every read lock is released. Below, the same evaluation runs on the shards of section 4.</p>
+  <div class="card">
+    <div class="row"><label class="f" style="flex:1">query string (engine layer parses it into a Filter) <input type="text" class="wide" id="q-str" value="@cat:{shoes} @price:[10 40] -blue"></label><button class="btn" id="q-go">run</button></div>
+    <div class="row" style="margin-top:.5rem"><span class="small muted">try:</span>
+      <button class="chip q-ex">*</button><button class="chip q-ex">red shoes</button><button class="chip q-ex">run* | hat</button><button class="chip q-ex">"running shoes"</button><button class="chip q-ex">@brand:{nik*}</button><button class="chip q-ex">@price:[(10 +inf]</button><button class="chip q-ex">-red</button><button class="chip q-ex">@title:(wool hat)</button>
+    </div>
+    <div class="row" style="margin-top:.5rem">
+      <label class="f">sort_by <select id="q-sort"><option value="">(none)</option><option value="price">price</option><option value="brand">brand</option><option value="title">title</option></select></label>
+      <label class="f">dir <select id="q-dir"><option>asc</option><option>desc</option></select></label>
+      <label class="f">offset <input type="number" id="q-off" value="0" min="0" style="width:60px"></label>
+      <label class="f">limit <input type="number" id="q-lim" value="10" min="0" style="width:60px"></label>
+      <label class="f">options <span><label><input type="checkbox" id="q-verbatim"> verbatim</label> <label><input type="checkbox" id="q-scores" checked> with_scores</label></span></label>
+    </div>
+    <div id="q-error" class="err small" style="margin-top:.4rem"></div>
+  </div>
+  <div class="flow">
+    <div class="stage"><h4>1. Filter tree</h4><div id="q-tree"></div></div>
+    <div class="stage" style="flex:2 1 360px"><h4>2. Per shard: <code>evaluate_checked</code></h4><div id="q-shards" class="small"></div></div>
+    <div class="stage"><h4>3. Merge</h4><div id="q-merge" class="small"></div></div>
+  </div>
+  <h3>Rows</h3>
+  <div class="card" id="q-results"></div>
+  <div class="grid2">
+    <div class="card small">
+      <h3 style="margin-top:0"><code>Filter</code> → bitmap, per variant</h3>
+      <table>
+        <tr><th>variant</th><th>evaluation on one shard</th></tr>
+        <tr><td><code>Eq(f, v)</code></td><td>tag/text: <code>tags.tokens.bitmap(normalize(v))</code>; numeric: <code>dict.bitmap(parse(v))</code>. Borrowed (<code>Cow::Borrowed</code>), no copy.</td></tr>
+        <tr><td><code>In(f, vs)</code></td><td>union of each value's set (<code>RecordSet::union_into</code>).</td></tr>
+        <tr><td><code>Range{f, min, max}</code></td><td><code>NumericDict::range_records</code>: bucket bitmaps for the aligned middle, per-entry sets at the two ends (section 6).</td></tr>
+        <tr><td><code>Pattern(f, p)</code></td><td>prefix: <code>by_value.range(prefix..)</code> while it still starts with it; suffix/infix/wildcard/fuzzy: a scan of the token dictionary; union of matching entries.</td></tr>
+        <tr><td><code>Phrase{f, terms, slop, in_order}</code></td><td>candidates = AND of the term sets; each candidate's stored value is re-analysed for positions; adjacency (or slop) checked.</td></tr>
+        <tr><td><code>Keys(ks)</code></td><td><code>keys.get(k)</code> for each: a hash lookup, no dictionary.</td></tr>
+        <tr><td><code>Exists(f)</code> / <code>Missing(f)</code></td><td><code>present[f]</code> borrowed / <code>live − present[f]</code>.</td></tr>
+        <tr><td><code>And</code></td><td>evaluate every child (errors must not be hidden by an empty sibling), <b>sort by length, intersect smallest first</b>, stop when empty.</td></tr>
+        <tr><td><code>Or</code> / <code>Not</code> / <code>All</code></td><td>union / <code>live − child</code> / <code>live</code> borrowed.</td></tr>
+      </table>
+      <p class="muted">Then <code>due_bitmap(now)</code> (section 9) and the leaving marks are subtracted. A filter that names an unknown field or the wrong type fails before any shard is locked (<code>validate_fields</code>).</p>
+    </div>
+    <div class="card small">
+      <h3 style="margin-top:0">After the bitmap</h3>
+      <p><b>Unsorted, no limit:</b> each shard materialises its rows; totals add.</p>
+      <p><b>Unsorted with limit (lazy):</b> shards return counts and a page is taken from the first shards' bitmaps; rows are copied in a second short read of each shard. If a shard's <code>epoch</code> changed between the two reads, the page is taken again. Row order is unspecified; <code>sort_by_key</code> or a page token makes it key order.</p>
+      <p><b>Sorted:</b> each shard walks the first sort field's <code>by_value</code> in order (reverse for desc), intersecting each entry's set with the filter bitmap, and emits <i>candidates</i> <code>(sort values, key, rid)</code>, ties on further fields then key, missing field last, stopping at <code>offset + limit</code>. The collection k-way merges the streams, takes the page, then copies only the page's rows in a second read of the shards that supplied one, checking epochs. Picking a candidate is about 100× cheaper than copying a row.</p>
+      <p><b>Scored:</b> <code>stats_of</code> first merges every shard's <code>ScoreStats</code> (N, total length, n per term) so statistics are collection-wide; then each shard runs <code>score_scan</code> under its read lock, building a <code>ScoreTree</code> once per shard (which words a pattern stands for, with the records of each) and scoring each match without re-reading other records. Top-k per shard, merged best first, ties by key.</p>
+      <p><b>After a position (page token):</b> a sorted query enters <code>by_value</code> at the token's value instead of walking to it; a scored one re-scores with the token's stored statistics so pages agree.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================ 6. NUMERIC -->
+<section class="page" id="page-numeric">
+  <h2>Numeric ranges: order key and buckets</h2>
+  <p class="lead">A <code>NumericDict</code> keeps distinct <code>Number</code>s (finite <code>f64</code>, <code>-0.0</code> stored as <code>0.0</code>) in a <code>BTreeMap</code>. A range over few distinct values just walks the map. Once a dictionary holds <b>4,096</b> distinct values it also keeps <b>range buckets</b>: bitmaps of aligned slices of the number line on three levels, 16× apart, so a wide range merges a handful of big bitmaps instead of thousands of per-value sets.</p>
+  <div class="card">
+    <div class="row">
+      <label class="f">value <input type="text" id="n-val" value="1234.5"></label>
+      <label class="f">shift (32…52, chosen from the data for ~64 values per finest bucket) <input type="range" id="n-shift" min="32" max="52" value="40"> <span id="n-shift-v" class="mono"></span></label>
+    </div>
+    <div id="n-out" style="margin-top:.7rem"></div>
+  </div>
+  <div class="grid2">
+    <div class="card small">
+      <h3 style="margin-top:0">Order-preserving key</h3>
+      <pre><code><span class="kw">fn</span> order_key(v: Number) -&gt; <span class="ty">u64</span> {
+    <span class="kw">let</span> bits = v.get().to_bits();
+    <span class="kw">if</span> bits &gt;&gt; 63 == 1 { !bits }          <span class="cm">// negative: flip all bits</span>
+    <span class="kw">else</span>              { bits | (1 &lt;&lt; 63) }  <span class="cm">// positive: set the top bit</span>
+}
+fine_id(v)      = (order_key(v) &gt;&gt; shift) <span class="kw">as</span> u32   <span class="cm">// shift ≥ 32 ⇒ fits</span>
+id_at(fine, l)  = fine &gt;&gt; (4 * l)                 <span class="cm">// l = 0, 1, 2</span></code></pre>
+      <p>IEEE-754 bit patterns of positive floats already sort as unsigned integers; flipping negatives and setting the sign bit of positives makes the whole line monotone. Dropping the low <code>shift</code> bits groups numbers that agree in sign, exponent and top mantissa bits, so buckets are <b>relative</b>: 16 values around 10⁹ and around 10⁻³ each get their own fine buckets.</p>
+      <h3>Choosing <code>shift</code></h3>
+      <p>At build time the dictionary tries each shift in 32…52 and keeps the one whose non-empty finest buckets hold about <code>VALUES_PER_BUCKET = 64</code> distinct values on average: fewer would make buckets as numerous (and as costly) as the values; more leaves more per-value merging at the ends of a range.</p>
+    </div>
+    <div class="card small">
+      <h3 style="margin-top:0">Build and maintenance without a background thread</h3>
+      <pre><code><span class="kw">struct</span> <span class="ty">Buckets</span> {
+    shift: <span class="ty">u32</span>, built_at: <span class="ty">usize</span>,
+    levels: [<span class="ty">BTreeMap&lt;u32, RoaringBitmap&gt;</span>; 3],
+    extra:  [<span class="ty">HashMap&lt;(u32, u32), u32&gt;</span>; 3],   <span class="cm">// (bucket, record) → surplus holds</span>
+}
+BUCKET_BUILD_AT   = 4096   <span class="cm">// build here; drop below half of the build size</span>
+BUILD_STEP_VALUES = 64     <span class="cm">// entries one write's step looks at</span>
+BUILD_STEP_HOLDS  = 4096   <span class="cm">// (value, record) pairs one step takes in</span></code></pre>
+      <ul>
+        <li>The build is a two-pass walk over the entries in value order, kept as a cursor; <b>every write advances it one bounded step</b>, so no write is slow and nothing runs in the background. The old buckets keep serving until the new ones are complete.</li>
+        <li>Every add and release updates all three levels in O(1) bitmap operations, so the buckets give <b>the same answer at every moment</b> as walking the map would.</li>
+        <li><code>range_records(min..max)</code> covers the range the way an integer range is split into aligned blocks: whole coarse buckets in the middle, finer ones toward the ends, and per-entry sets for the partial finest buckets at both ends.</li>
+        <li>A rebuild starts when the distinct count has doubled or halved enough that the chosen shift no longer fits the data.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================ 7. AGGREGATION -->
+<section class="page" id="page-agg">
+  <h2>Aggregation: partials and exact merge</h2>
+  <p class="lead">The engine's <code>aggregate</code> pipeline maps <code>group_by</code> with reducers onto the collection's grouped query. Each shard (and each partition) keeps <b>one partial accumulator per group</b>; partials are merged exactly, so the result does not depend on the shard count, the partition count or the order of records. Steps after the first group run on the merged rows.</p>
+  <div class="card">
+    <div class="row">
+      <label class="f" style="flex:1">query <input type="text" class="wide" id="a-q" value="*"></label>
+      <label class="f">group_by <select id="a-group"><option value="cat">cat</option><option value="brand">brand</option><option value="cat,brand">cat, brand</option></select></label>
+    </div>
+    <div class="row" style="margin-top:.4rem"><span class="small muted">reducers:</span>
+      <label><input type="checkbox" class="a-red" value="COUNT" checked> COUNT → n</label>
+      <label><input type="checkbox" class="a-red" value="SUM" checked> SUM @price → total</label>
+      <label><input type="checkbox" class="a-red" value="AVG" checked> AVG @price → avg</label>
+      <label><input type="checkbox" class="a-red" value="MIN"> MIN</label><label><input type="checkbox" class="a-red" value="MAX"> MAX</label>
+      <label><input type="checkbox" class="a-red" value="STDDEV"> STDDEV @price</label>
+      <label><input type="checkbox" class="a-red" value="COUNT_DISTINCT"> COUNT_DISTINCT @brand</label>
+    </div>
+    <div class="row" style="margin-top:.4rem">
+      <label class="f">apply <input type="text" id="a-apply" value="@total * 2 → double" style="width:200px"></label>
+      <label class="f">filter <input type="text" id="a-filter" value="@n >= 1" style="width:110px"></label>
+      <label class="f">sort_by <input type="text" id="a-sort" value="@total desc" style="width:120px"></label>
+      <label class="f">limit <input type="number" id="a-limit" value="10" min="0" style="width:60px"></label>
+      <button class="btn" id="a-go">aggregate</button>
+    </div>
+    <div id="a-error" class="err small" style="margin-top:.4rem"></div>
+  </div>
+  <div class="flow">
+    <div class="stage" style="flex:2 1 340px"><h4>1. Per shard: <code>FieldAcc</code> partials</h4><div id="a-partials" class="small"></div></div>
+    <div class="stage"><h4>2. <code>merge_groups</code></h4><div id="a-merged" class="small"></div></div>
+    <div class="stage"><h4>3. <code>run_steps</code> on rows</h4><div id="a-steps" class="small"></div></div>
+  </div>
+  <h3>Rows</h3><div class="card" id="a-result"></div>
+  <div class="grid2">
+    <div class="card small">
+      <h3 style="margin-top:0">The accumulator</h3>
+      <pre><code><span class="kw">struct</span> <span class="ty">FieldAcc</span> {
+    n:    <span class="ty">u64</span>,          <span class="cm">// records of the group that have the field</span>
+    sum:  <span class="ty">ExactSum</span>,     <span class="cm">// correctly rounded, order-independent</span>
+    min:  <span class="ty">Option&lt;f64&gt;</span>, max: <span class="ty">Option&lt;f64&gt;</span>,
+    mean: <span class="ty">f64</span>, m2: <span class="ty">f64</span>,  <span class="cm">// Welford, for STDDEV</span>
+}
+<span class="kw">struct</span> <span class="ty">ExactSum</span> { small: Partials, big: Partials }  <span class="cm">// |x| ≥ 1e288 scaled by 2⁻⁶⁴</span></code></pre>
+      <ul>
+        <li><b>ExactSum</b> keeps non-overlapping partial sums (Shewchuk-style), so adding in any order on any number of shards and merging gives the correctly rounded true sum. Very large magnitudes go to a second accumulator scaled by 2⁻⁶⁴ so partials cannot overflow.</li>
+        <li><b>Merge:</b> counts and <code>n</code> add; sums merge partial by partial; min/max combine; <code>avg = sum / n</code> (never an average of averages); Welford means and <code>m2</code> combine with the parallel-variance formula.</li>
+        <li><b>Group by one field:</b> the shard walks that field's dictionary and intersects each entry's set with the filter bitmap, so <code>COUNT</code> alone visits no record. Groups by several fields and numeric reducers read the records of the groups.</li>
+        <li>A record missing a group-by field falls in the <code>None</code> group, so group counts add up to the match count.</li>
+      </ul>
+    </div>
+    <div class="card small">
+      <h3 style="margin-top:0">Where steps run</h3>
+      <ul>
+        <li><code>group_by</code> and its reducers: on every shard, then merged; across a cluster, each partition returns <code>combine_groups</code> partials (<code>QueryParts</code>) and the answering pod merges them the same way.</li>
+        <li><code>apply</code>, <code>filter</code>, <code>sort_by (max)</code>, <code>limit</code>, further <code>group_by</code>: <code>aggregate::run_steps</code> on the merged rows, on the pod that answers.</li>
+        <li>Steps <b>before</b> the first <code>group_by</code> need documents: they run over at most 1,000,000 documents and fail clearly beyond.</li>
+        <li>Expressions (<code>expr/</code>) are parsed once and bounded: 128 nesting levels, 1000 terms.</li>
+        <li>Cursors: an open pipeline's rows handed out in batches; at most 128 per index and pod, freed after the idle time; reads through another index fail and name the cursor's own index.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================ 8. LOCKS -->
+<section class="page" id="page-lock">
+  <h2>Locks and concurrency</h2>
+  <p class="lead">Each shard sits behind a task-fair <code>parking_lot::RwLock</code> and a <b>gate</b> in front of it. The gate decides who goes first when reads and writes wait for the same shard: writes that queue up go through together before the reads that came after them, a read never waits for a write that came after it, and reads join a snapshot's read lock instead of queueing behind a waiting write.</p>
+  <div class="card">
+    <h3 style="margin-top:0">Gate simulator</h3>
+    <p class="small muted">Arrivals at one shard, in order. Durations are abstract ticks. Edit the sequence: <code>R</code> read (get, query, count), <code>W</code> write, <code>S</code> snapshot read (holds the read lock for long), with a duration, e.g. <code>R3</code>.</p>
+    <div class="row"><label class="f" style="flex:1">arrivals, one per tick <input type="text" class="wide" id="l-seq" value="R3 R3 W2 R2 W1 R2"></label><button class="btn" id="l-go">schedule</button>
+      <button class="chip l-ex">R3 R3 W2 R2 W1 R2</button><button class="chip l-ex">S6 W2 R1 R1 R1</button><button class="chip l-ex">W2 W2 W2 R1</button></div>
+    <div id="l-lanes" style="margin-top:.8rem"></div>
+    <ol class="steps small" id="l-notes" style="margin-top:.6rem"></ol>
+  </div>
+  <div class="grid2">
+    <div class="card small">
+      <h3 style="margin-top:0">The gate</h3>
+      <pre><code><span class="kw">struct</span> <span class="ty">Gate</span> {
+    arrivals:       <span class="ty">AtomicU64</span>,   <span class="cm">// reads in the high 32 bits, writes in the low 32: one word,</span>
+                                 <span class="cm">// so of a read and a write arriving at once exactly one sees the other</span>
+    writes_through: <span class="ty">AtomicU32</span>,   <span class="cm">// every write with a ticket below this has ended</span>
+    ended:          <span class="ty">Mutex&lt;VecDeque&lt;bool&gt;&gt;</span>, <span class="cm">// which later tickets ended out of order</span>
+    reads_done / snapshot_reads: counters
+}</code></pre>
+      <ul>
+        <li>A <b>write</b> takes a ticket (its count of earlier writes), waits for the reads that arrived before it, then takes the write lock. It holds the ticket while it waits and while it holds the lock.</li>
+        <li>A <b>read</b> that arrives while writes hold tickets waits at the gate until every write that had a ticket at its arrival has finished. So writes batch up behind the reads in progress and all go through together.</li>
+        <li>A <b>write session</b> (a multi-key call) holds one ticket on every shard it touches from first touch to end, so no read slips between two of its operations on a shard; it waits for in-progress reads once per shard.</li>
+        <li>While a <b>snapshot</b> holds a shard's read lock, reads skip the gate and <code>read_recursive</code> into it, even if a write is waiting; otherwise every search, which reads all shards, would stall for the snapshot's duration. A write session that must wait for a snapshot gives back its tickets on the other shards meanwhile.</li>
+      </ul>
+    </div>
+    <div class="card small">
+      <h3 style="margin-top:0">What a reader may assume</h3>
+      <ul>
+        <li>A single-record write is atomic: a reader never sees a record without its index entries, because the record and its dictionaries change under one write lock.</li>
+        <li>A query sees each shard at one consistent moment, but not all shards at the same moment: there is no global lock.</li>
+        <li>Two-phase reads (sorted pages, lazy unsorted pages) compare the shard's <code>epoch</code> between phases; if a write happened, the shard's rows are taken again.</li>
+        <li>Engine-level calls that change which hashes belong to which index (<code>create_index</code>, <code>drop_index</code>, <code>alter_index</code>) are serialised against hash writes by the server's own lock, above the shards.</li>
+        <li>Library calls on the server run on tokio's blocking pool so a long scan never stalls the async runtime; the expiry tick and the snapshot timer are threads of the <code>Database</code>.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ================================================================ 9. EXPIRY, LOG, SNAPSHOT -->
+<section class="page" id="page-expiry">
+  <h2>Expiry, write log, snapshot</h2>
+  <p class="lead">Expiry is a per-shard queue that reads consult and a timer drains. The log numbers every successful change with a gapless LSN under the shard lock. A snapshot is a versioned, checksummed file of records (never of indexes), written shard by shard under read locks.</p>
+  <div class="grid2">
+    <div class="card small">
+      <h3 style="margin-top:0">Expiry</h3>
+      <pre><code>expires: <span class="ty">HashMap&lt;RecordId, u64&gt;</span>        <span class="cm">// ms since the Unix epoch</span>
+queue:   <span class="ty">BTreeSet&lt;(u64, RecordId)&gt;</span>     <span class="cm">// ordered by (expires_at, id)</span>
+
+due(now)        = queue.iter().take_while(|(at, _)| at &lt;= now)   <span class="cm">// front only</span>
+due_bitmap(now) = due(now).collect()        <span class="cm">// one comparison when nothing is due</span>
+remove_due(now, limit): pop the front while at &lt;= now, delete(key)  <span class="cm">// the normal delete path</span></code></pre>
+      <ul>
+        <li><b>Exact reads:</b> every filter result has <code>due_bitmap(clock.now())</code> subtracted before sorting, grouping or scoring, so a record is invisible from its expiry instant whether or not it has been removed.</li>
+        <li><b>Removal</b> runs through <code>delete</code>, so dictionaries, bitmaps and buckets are updated like any write: when a write touches the shard (<code>touch</code>), and on the expiry thread every <code>expiry_tick</code> (100 ms), a bounded number per shard per tick.</li>
+        <li>Removal of due records is <b>not logged</b>: each replica removes with its own clock. A replica that applies an entry after its clock passed that record's expiry may already have removed it, which is why log replay reproduces the primary only when entries are applied before the affected expiry times.</li>
+        <li>TTL 0 expires at once; capped at the end of year 9999; a plain write clears the TTL (<code>clear_expiry</code> on replace).</li>
+      </ul>
+      <div class="row"><input type="range" id="e-clock" min="0" max="120" value="0" style="width:60%"> <span id="e-now" class="mono"></span></div>
+      <div class="timeline" id="e-timeline"></div>
+      <div id="e-table"></div>
+    </div>
+    <div class="card small">
+      <h3 style="margin-top:0">Write log</h3>
+      <ul>
+        <li>Off by default in the library (<code>Config::log_enabled</code>); the server turns it on. With it off, a write pays nothing.</li>
+        <li>A <code>LogEntry</code> is <b>logical</b>: the operation and its arguments, numbers canonical, expiry absolute. Replaying entries in LSN order on an empty <code>Database</code> (<code>Database::apply</code>) gives the same records, values and expiries.</li>
+        <li>LSNs start at 1 and are gapless. The number is taken under one lock shared by all shards <b>while the shard's write lock is still held</b>, so the entries of one key are in the order the changes were applied, and a write that fails or changes nothing (delete of a missing key) gets no entry.</li>
+        <li>Recent entries are kept encoded in memory, as many as fit in <code>log_buffer_bytes</code> (256 MiB; the server caps it at a quarter of the memory limit). What counts is the allocation, not the encoded size: for the shortest entries over 3× their bytes.</li>
+        <li>The server's memory guard counts live bytes <b>without</b> the log on both sides, so a full log never refuses writes and deleting records always makes room.</li>
+      </ul>
+      <h3>Snapshot</h3>
+      <ul>
+        <li>Timer (5 min), on demand, on clean shutdown. One shard at a time under that shard's read lock; reads join it (section 8).</li>
+        <li><code>…rsnap.tmp</code> → flush → <code>fsync</code> → rename; then older files are deleted keeping the newest intact older one, so a damaged file never uses up the fallback.</li>
+        <li>Indexes are not stored: <code>Database::open</code> rebuilds dictionaries by inserting the records (the <code>bulk_build</code> path). Records already expired at load are dropped. The seed and shard count re-shard keys if the count changed.</li>
+      </ul>
+    </div>
+  </div>
+  <h3>Snapshot file format (version 3, little-endian; click a block)</h3>
+  <div class="grid2"><div class="snap" id="snap"></div><div class="card" id="snap-detail"></div></div>
+</section>
+
+<!-- ================================================================ 10. CLUSTER -->
+<section class="page" id="page-cluster">
+  <h2>Server and cluster</h2>
+  <p class="lead"><code>rations-server</code> wraps one <code>Database</code> per pod. A partition is R pods: the master applies writes and streams its log; replicas apply it. Any pod serves any request: the <b>router</b> forwards by slot, fans queries out and merges with <code>QueryParts</code>. A Kubernetes Lease elects each partition's master; terms fence the old one.</p>
+  <div class="card">
+    <div class="row">
+      <label class="f">P <input type="range" id="c-p" min="1" max="8" value="3"> <span id="c-p-v" class="mono"></span></label>
+      <label class="f">R <input type="range" id="c-r" min="1" max="5" value="3"> <span id="c-r-v" class="mono"></span></label>
+      <label class="f">key <input type="text" id="c-key" value="item:1"></label>
+      <label class="f">acks <select id="c-acks"><option>LEADER</option><option>NONE</option><option>ALL</option></select></label>
+      <button class="btn" id="c-write">write</button><button class="btn ghost" id="c-query">search</button><button class="btn ghost" id="c-heal">all pods back</button>
+    </div>
+    <dl class="kv" style="margin-top:.6rem" id="c-route"></dl>
+  </div>
+  <p class="small muted">Click a pod to kill or restart it.</p>
+  <div class="parts" id="c-parts"></div>
+  <div class="card" style="margin-top:1rem"><h3 style="margin-top:0">Event log</h3><ol class="steps small" id="c-log"></ol></div>
+  <div class="grid2">
+    <div class="card small">
+      <h3 style="margin-top:0">Router (<code>router.rs</code>)</h3>
+      <ul>
+        <li>A write or a <code>MASTER</code> read goes to the owning partition's master. The router is not told who that is: it tries the pod that answered last, then the others; a replica answers <code>FAILED_PRECONDITION</code> ("not the master"), so the first pod that accepts is the master. After a failover the old master is <code>UNAVAILABLE</code> and the next pod tried is the new master as soon as it has won.</li>
+        <li>A <code>REPLICA_OK</code> read goes to any pod of the partition in turn; a replica that has not caught up answers <code>UNAVAILABLE</code> and the next is tried.</li>
+        <li>A connection broken mid-call counts as unreachable for reads and idempotent calls, <b>not for writes</b>: the master may have applied it, so the client gets the error and decides.</li>
+        <li>A call no pod took is tried once more after <code>retry_delay</code>; a longer failover (up to one lease period) ends in <code>UNAVAILABLE</code> for the client to retry. Forwarded calls carry a metadata key and are never forwarded twice.</li>
+        <li><code>HashSetMany</code> is split by partition (≤ 4 MiB per request) and each partition's entries are applied on its master in rounds of ≤ 1,024 so other calls get a turn.</li>
+      </ul>
+      <h3>Replication (<code>replication.rs</code>)</h3>
+      <ul>
+        <li><b>Exactly once:</b> a replica remembers its applied LSN and asks for entries after it; it skips entries at or below and treats a gap as damage, asking for a full sync.</li>
+        <li><b>Full sync</b> is a snapshot neither side ever holds whole: the master streams each shard as it reads it (under that shard's read lock), the replica drops its data when the sync begins and loads each shard as it arrives; until complete it serves nothing, belongs to no history and may not lead.</li>
+        <li>The master keeps as many recent entries as fit in the log buffer; a replica further behind than that gets a full sync.</li>
+      </ul>
+    </div>
+    <div class="card small">
+      <h3 style="margin-top:0">Election (<code>election.rs</code>)</h3>
+      <ul>
+        <li>One Lease per partition (10 s, renewed every 2 s). A new holder starts a higher <b>term</b>; replication messages carry it and a pod refuses a stream or report of another term.</li>
+        <li>A master accepts writes only until <code>lease_duration</code> after the start of its last successful renewal, never later than the expiry other pods see.</li>
+        <li>Only a pod that was <b>in sync</b> at its last contact (the master's verdict rides on every progress report) may campaign, so no <code>ALL</code>-acknowledged write is lost. A replica whose data came from another term is full-synced unless its data ends at or before what the new master had applied at takeover.</li>
+        <li>Every acquisition after the first raises the <b>generation</b> and records the reason (<code>failover</code>; <code>restore</code> when a pod with no data takes an expired lease after a whole lease duration and loads its local snapshot).</li>
+      </ul>
+      <h3>Acks (<code>acks.rs</code>)</h3>
+      <ul>
+        <li><code>NONE</code>: reply once the master has the request. <code>LEADER</code>: once applied on the master. <code>ALL</code>: once every in-sync replica reported the LSN; <code>NOT_ENOUGH_REPLICAS</code> below <code>min_insync_replicas</code>. In sync = within <code>replica_lag_max</code> (10 s) of the master.</li>
+      </ul>
+      <h3>Memory guard (<code>memory.rs</code>)</h3>
+      <ul>
+        <li>The node reads live bytes and the limit from a <code>MemoryProbe</code>. Above <code>--memory-guard-percent</code> the master refuses calls that add data with <code>RESOURCE_EXHAUSTED</code>, resuming 5 points below; the log is excluded on both sides. Reads, deletes, expiry changes, aliases and drops always work; replicas always apply their master's log.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+</main>
+</div>
+
+<script>
+'use strict';
+const $ = (s, r = document) => r.querySelector(s); const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const fmtNum = n => Number.isInteger(n) ? String(n) : String(+n.toFixed(4));
+const fmtInt = n => n.toLocaleString('en-US');
+function bits(set, size, labels) { let h = '<span class="bits">'; for (let i = 0; i < size; i++) h += `<span class="bit ${set.has(i) ? 'on' : ''}" title="${esc(labels && labels[i] ? labels[i] : 'rid ' + i)}">${i}</span>`; return h + '</span>'; }
+
+// ---------------------------------------------------------------- nav
+$$('#nav button').forEach(b => b.addEventListener('click', () => showPage(b.dataset.page)));
+function showPage(p) { $$('#nav button').forEach(b => b.classList.toggle('active', b.dataset.page === p)); $$('section.page').forEach(s => s.classList.toggle('active', s.id === 'page-' + p)); location.hash = p; window.scrollTo(0, 0); }
+if (location.hash && $('#page-' + location.hash.slice(1))) showPage(location.hash.slice(1));
+
+// ---------------------------------------------------------------- 1. struct listing
+const STRUCTS = [
+  ['<span class="kw">struct</span> <span class="ty">Database</span> {', 'db.rs', 'Owns the collections (a registry behind a lock; a <code>Collection</code> handle, once obtained, never touches it again), the shared <code>FieldNames</code>, the clock, the expiry thread, the snapshot thread and the write log. <code>Config</code>: <code>shards_per_collection</code> (default 2 × CPUs), <code>max_field_names</code> (65,536), <code>expiry_tick</code> (100 ms), <code>snapshot_dir</code>/<code>snapshot_interval</code> (5 min), <code>log_enabled</code> (false), <code>log_buffer_bytes</code> (256 MiB).'],
+  ['    names:       <span class="ty">Arc&lt;FieldNames&gt;</span>,        <span class="cm">// name ↔ FieldId(u32), once per database, never reclaimed</span>', 'schema.rs', '<code>FieldNames</code> is an <code>RwLock</code>\'d interner shared by every collection and record of the database. Ids are <code>u32</code>, so a <code>Record</code> can refer to a field by 4 bytes. The cap (<code>max_field_names</code>) is checked before a write mutates anything; a write past it fails with <code>TooManyFields</code>.'],
+  ['    collections: <span class="ty">RwLock&lt;HashMap&lt;String, Collection&gt;&gt;</span>,', 'db.rs', 'Named collections. The engine layer creates one per index plus the plain-hash collection and the reserved registry collections (names starting with <code>__</code>).'],
+  ['    log:         <span class="ty">Option&lt;Log&gt;</span>,             <span class="cm">// LSN counter + in-memory ring of encoded entries</span>', 'log.rs', 'Present when <code>log_enabled</code>. One lock shared by all shards hands out LSNs; the ring keeps encoded entries up to <code>log_buffer_bytes</code>, oldest dropped first. The server streams from here to replicas.'],
+  ['}', '', ''],
+  ['<span class="kw">struct</span> <span class="ty">Collection</span> → <span class="ty">Arc&lt;Inner&gt;</span> {', 'collection.rs', 'A cheap, cloneable handle. <code>Inner</code> is shared; a handle also carries <code>sees_leaving</code> (whether reads see records marked as leaving).'],
+  ['    seed:   <span class="ty">u64</span>,                       <span class="cm">// key → shard hash seed, random per collection, saved in snapshots</span>', 'collection.rs', 'Section 2: <code>shard_of(seed, shards.len(), key)</code>. Stored in every snapshot with the shard count so a restore can re-shard.'],
+  ['    schema: <span class="ty">ResolvedSchema</span>,            <span class="cm">// FieldId → Text | Numeric | Tag(TagOptions)</span>', 'schema.rs', 'The indexed fields by id. <code>TagOptions</code>: <code>separator</code>, <code>case_sensitive</code>, <code>fold_sort</code>, <code>whole</code>, <code>keep_empty</code>, <code>words</code>, <code>stem</code>, <code>analyzer: Option&lt;Arc&lt;CompiledAnalyzer&gt;&gt;</code>. An engine <code>text</code> field is <code>Tag{words: true, stem: true}</code> (english) or with an analyzer.'],
+  ['    shards: <span class="ty">Box&lt;[ShardLock]&gt;</span>,           <span class="cm">// each: Gate + parking_lot::RwLock&lt;Shard&gt;</span>', 'lock.rs', 'Section 8. The only synchronisation in the storage layer: everything below this line is single-threaded code that assumes the lock is held.'],
+  ['    clock:  <span class="ty">Arc&lt;dyn Clock&gt;</span>, log: <span class="ty">Option&lt;LogLink&gt;</span>,', 'expiry.rs', 'The clock decides what is due (<code>SystemClock</code> or a <code>ManualClock</code> in tests). <code>LogLink</code> ties writes of this collection to the database log.'],
+  ['}', '', ''],
+  ['<span class="kw">struct</span> <span class="ty">Shard</span> {', 'shard.rs', 'A slice of a collection holding its records and the index over exactly those records. No locking here: the collection synchronises access.'],
+  ['    keys:     <span class="ty">HashMap&lt;Arc&lt;str&gt;, RecordId&gt;</span>,   <span class="cm">// key → slot</span>', 'shard.rs', 'Point lookups (<code>get</code>, <code>exists</code>, <code>Filter::Keys</code>) are one hash probe. The <code>Arc&lt;str&gt;</code> is shared with the <code>Record</code>, so a key is stored once.'],
+  ['    records:  <span class="ty">Vec&lt;Option&lt;Record&gt;&gt;</span>,          <span class="cm">// slot = RecordId.0</span>', 'shard.rs', '<code>Record { key: Arc&lt;str&gt;, fields: Box&lt;[(FieldId, ValueId)]&gt; }</code>, fields sorted by id. A record stores no bytes of its own: every value is a <code>ValueId</code> into a dictionary of this shard.'],
+  ['    free:     <span class="ty">Vec&lt;u32&gt;</span>,                     <span class="cm">// vacant slots, reused LIFO</span>', 'shard.rs', '<code>next_id</code> peeks <code>free.last()</code> without popping; the slot is consumed only when the write commits, so a failed write leaves the free list as it was.'],
+  ['    live:     <span class="ty">RoaringBitmap</span>,                <span class="cm">// occupied slots</span>', 'shard.rs', 'The universe: <code>Filter::All</code> borrows it, <code>Not</code> and <code>Missing</code> subtract from it.'],
+  ['    indexes:  <span class="ty">BTreeMap&lt;FieldId, FieldIndex&gt;</span>,  <span class="cm">// one per indexed field</span>', 'shard.rs', '<code>FieldIndex { dict: Dict, present: RoaringBitmap, tags: Option&lt;TagIndex&gt; }</code>. <code>dict</code> is <code>Text(TextDict)</code> or <code>Numeric(NumericDict)</code> and holds the stored value; <code>present</code> is the records that have the field; <code>tags</code> is the token index of a tag or text field.'],
+  ['        ├ dict:    <span class="ty">TextDict</span> | <span class="ty">NumericDict</span>      <span class="cm">// Core { slab, free, by_value }</span>', 'dict.rs', '<code>Core&lt;K, P&gt; { slab: Vec&lt;Option&lt;Entry&lt;K,P&gt;&gt;&gt;, free: Vec&lt;u32&gt;, by_value: BTreeMap&lt;K, ValueId&gt; }</code>, <code>Entry { value, count: u64, payload: RecordSet }</code>. <code>TextDict</code> keys are <code>Arc&lt;[u8]&gt;</code> in byte order; <code>NumericDict</code> keys are <code>Number</code> in numeric order, plus optional range buckets (section 6).'],
+  ['        ├ present: <span class="ty">RoaringBitmap</span>', 'shard.rs', 'Records holding the field: <code>Exists</code>, <code>Missing</code>, <code>index_missing</code>, and the "missing" group of a group-by.'],
+  ['        └ tags:    <span class="ty">Option&lt;TagIndex&gt;</span> { tokens: <span class="ty">Option&lt;TextDict&gt;</span>, folded: <span class="ty">Option&lt;TextDict&gt;</span>, length: <span class="ty">u64</span> }', 'shard.rs', '<code>tokens</code>: each separated tag or each word/<code>+stem</code> term → records (None for a case-sensitive whole-value tag: the value dictionary serves). <code>folded</code>: lower-cased whole values for <code>fold_sort</code> sorting and grouping. <code>length</code>: running total of words in stored values for BM25\'s average document length.'],
+  ['    plain:    <span class="ty">PlainValues</span>,                  <span class="cm">// Core&lt;Arc&lt;[u8]&gt;, ()&gt;: unindexed values, refcounted</span>', 'dict.rs', 'Values of fields the schema does not name, stored once per shard with a reference count and no bitmap. They are returned by <code>get</code> and <code>return_fields</code> but cannot be filtered, sorted or grouped.'],
+  ['    expires:  <span class="ty">HashMap&lt;RecordId, u64&gt;</span>,       <span class="cm">// expiry in ms since the epoch</span>', 'shard.rs', 'Section 9. Present only for records with a TTL.'],
+  ['    queue:    <span class="ty">BTreeSet&lt;(u64, RecordId)&gt;</span>,    <span class="cm">// same expiries, ordered; only the front is read</span>', 'shard.rs', '<code>due(now)</code> is <code>take_while(at &lt;= now)</code> from the front: O(due) with nothing else scanned.'],
+  ['    leaving:  <span class="ty">Option&lt;Box&lt;Leaving&gt;&gt;</span>,         <span class="cm">// rule + bitmap of records reads hide</span>', 'leaving.rs', 'A key rule marks records as leaving; their ids are kept as a bitmap subtracted from every read like due records, and their words are taken out of the BM25 statistics. Not snapshotted, not replicated.'],
+  ['    epoch:    <span class="ty">u64</span>,                         <span class="cm">// bumped by every public write entry point</span>', 'shard.rs', 'Lets a two-phase read (candidates, then rows) detect a write in between and retry that shard.'],
+  ['}', '', ''],
+  ['<span class="kw">enum</span> <span class="ty">RecordSet</span> { One(<span class="ty">u32</span>), Many(<span class="ty">RoaringBitmap</span>) }   <span class="cm">// per dictionary entry</span>', 'dict.rs', 'The ids of the records holding one value. Inline while it holds exactly one id (a bitmap with one id costs ~190 bytes of heap), a roaring bitmap from the second id on. <code>union_into</code>, <code>intersection</code>, <code>as_bitmap</code> (<code>Cow</code>) feed the filter evaluation.'],
+];
+let selStruct = 11;
+function renderStructs() {
+  $('#structs').innerHTML = STRUCTS.map((s, i) => `<div class="ln ${i === selStruct ? 'sel' : ''}" data-i="${i}">${s[0]}</div>`).join('');
+  $$('#structs .ln').forEach(el => el.addEventListener('click', () => { if (STRUCTS[+el.dataset.i][2]) { selStruct = +el.dataset.i; renderStructs(); } }));
+  const s = STRUCTS[selStruct]; $('#struct-detail').innerHTML = `<div class="small muted mono">${s[1]}</div><p class="small">${s[2]}</p>`;
+}
+renderStructs();
+
+// ---------------------------------------------------------------- 2. shard_of, ported
+const M64 = (1n << 64n) - 1n, KC = 0x9E3779B97F4A7C15n;
+const rotl = (x, r) => ((x << BigInt(r)) | (x >> BigInt(64 - r))) & M64;
+const hex = x => '0x' + x.toString(16).padStart(16, '0');
+function shardOf(seed, shards, key, trace) {
+  const bytes = new TextEncoder().encode(key);
+  let h = (seed ^ ((BigInt(bytes.length) * KC) & M64)) & M64;
+  if (trace) trace.push(`h = seed ^ (len=${bytes.length} × K) = <code>${hex(h)}</code>`);
+  const word = (off, n) => { let w = 0n; for (let i = 0; i < n; i++) w |= BigInt(bytes[off + i]) << BigInt(8 * i); return w; };
+  let off = 0;
+  for (; off + 8 <= bytes.length; off += 8) { const w = word(off, 8); h = rotl(((h ^ w) * KC) & M64, 29); if (trace) trace.push(`chunk <code>${esc(key.slice(off, off + 8))}</code> = ${hex(w)} (LE): h = rotl((h ^ word) × K, 29) = <code>${hex(h)}</code>`); }
+  if (off < bytes.length) { const w = word(off, bytes.length - off); h = rotl(((h ^ w) * KC) & M64, 29); if (trace) trace.push(`rest <code>${esc(key.slice(off))}</code> zero-padded = ${hex(w)}: h = <code>${hex(h)}</code>`); }
+  h = ((h ^ (h >> 30n)) * 0xBF58476D1CE4E5B9n) & M64; h = ((h ^ (h >> 27n)) * 0x94D049BB133111EBn) & M64; h ^= h >> 31n;
+  if (trace) trace.push(`splitmix64 finaliser: h = <code>${hex(h)}</code>`);
+  const s = Number(h % BigInt(Math.max(1, shards)));
+  if (trace) trace.push(`shard = h mod ${shards} = <b>${s}</b>`);
+  return s;
+}
+function parseSeed() { const v = $('#s-seed').value.trim(); try { return BigInt(v) & M64; } catch { return 0n; } }
+function renderShardOf() {
+  const trace = []; shardOf(parseSeed(), +$('#s-n').value || 1, $('#s-key').value, trace);
+  $('#s-steps').innerHTML = trace.map(t => `<li>${t}</li>`).join('');
+  const n = Math.max(1, Math.min(4096, +$('#s-n').value || 1)), count = Math.max(1, Math.min(200000, +$('#s-count').value || 1));
+  const buckets = new Array(n).fill(0); const seed = parseSeed();
+  for (let i = 0; i < count; i++) buckets[shardOf(seed, n, 'item:' + i)]++;
+  const max = Math.max(...buckets), mean = count / n; const sd = Math.sqrt(buckets.reduce((a, b) => a + (b - mean) ** 2, 0) / n);
+  $('#s-hist').innerHTML = buckets.slice(0, 64).map((b, i) => `<div style="height:${(b / max * 100).toFixed(1)}%" title="shard ${i}: ${b}"><span>${n <= 16 ? b : ''}</span></div>`).join('');
+  $('#s-hist-note').textContent = `${fmtInt(count)} keys over ${n} shards${n > 64 ? ' (first 64 shown)' : ''}: mean ${mean.toFixed(1)}, std dev ${sd.toFixed(1)} (binomial expectation ≈ ${Math.sqrt(mean * (1 - 1 / n)).toFixed(1)}).`;
+}
+['s-key', 's-seed', 's-n', 's-count'].forEach(id => $('#' + id).addEventListener('input', renderShardOf)); renderShardOf();
+const CRC_T = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32(s) { const b = new TextEncoder().encode(s); let c = 0xFFFFFFFF; for (const x of b) c = CRC_T[(c ^ x) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+const SLOTS = 5040;
+function renderSlots() {
+  const key = $('#s-ckey').value, P = Math.max(1, Math.min(5040, +$('#s-p').value || 1)); const crc = crc32(key), slot = crc % SLOTS, part = slot % P;
+  $('#s-cout').innerHTML = `<dt>crc32(key)</dt><dd class="mono">${crc}</dd><dt>slot</dt><dd class="mono">${crc} mod 5040 = <b>${slot}</b></dd><dt>partition</dt><dd class="mono">table[slot] = ${slot} mod ${P} = <b>${part}</b></dd><dt>crc32 mod P</dt><dd class="mono">${crc % P} ${SLOTS % P === 0 ? '<span class="pill ok">equal: P divides 5040</span>' : '<span class="pill warn">differs: P does not divide 5040, data of a version without slots is refused</span>'}</dd>`;
+}
+['s-ckey', 's-p'].forEach(id => $('#' + id).addEventListener('input', renderSlots)); renderSlots();
+
+// ---------------------------------------------------------------- 3. memory estimator
+function renderMem() {
+  const n = +$('#m-n').value || 0, u = +$('#m-u').value || 0, l = +$('#m-l').value || 0, t = +$('#m-t').value || 0;
+  // fitted to BENCHMARKS.md: base ≈ 150 B, low-cardinality field ≈ 10 B, unique field ≈ 350 B (slab entry + BTreeMap node + Arc<[u8]> + One/Many), text words field ≈ +190 B over a plain field
+  const per = 150 + l * 10 + u * 350 + t * 190; const total = per * n;
+  $('#m-out').innerHTML = `<dt>per record</dt><dd>≈ ${fmtInt(per)} bytes</dd><dt>total live heap</dt><dd>≈ ${(total / 2 ** 30).toFixed(2)} GiB for ${fmtInt(n)} records</dd><dt>what dominates</dt><dd>${u ? 'unique fields: each needs its own slab entry, ordered-map node and value bytes per shard' : t ? 'text fields: every word and stem is a dictionary entry with a RecordSet' : 'the record itself: key, (FieldId, ValueId) pairs, hash map node, live/present bits'}</dd><dt>not counted</dt><dd>the write log (server: up to a quarter of the limit), range buckets (≈ a bitmap per 64 distinct numbers), snapshot buffers, allocator overhead on peaks</dd>`;
+}
+['m-n', 'm-u', 'm-l', 'm-t'].forEach(id => $('#' + id).addEventListener('input', renderMem)); renderMem();
+
+// ---------------------------------------------------------------- engine model (sections 4, 5, 7)
+const STOP = new Set(['a', 'an', 'and', 'are', 'as', 'at', 'be', 'but', 'by', 'for', 'if', 'in', 'into', 'is', 'it', 'no', 'not', 'of', 'on', 'or', 'such', 'that', 'the', 'their', 'then', 'there', 'these', 'they', 'this', 'to', 'was', 'will', 'with']);
+function stem(w) { if (w.length <= 3) return w; if (w.endsWith('ies')) return w.slice(0, -3) + 'i'; if (w.endsWith('sses')) return w.slice(0, -2); if (w.endsWith('ing') && w.length > 5) { let s = w.slice(0, -3); if (/([^aeiou])\1$/.test(s)) s = s.slice(0, -1); return s; } if (w.endsWith('ed') && w.length > 4) { let s = w.slice(0, -2); if (/([^aeiou])\1$/.test(s)) s = s.slice(0, -1); return s; } if (/[sxz]es$|[cs]hes$/.test(w)) return w.slice(0, -2); if (w.endsWith('s') && !w.endsWith('ss')) return w.slice(0, -1); return w; }
+function words(text) { const out = []; let pos = 0; const re = /[A-Za-z0-9\u00C0-\u024F]+/g; let m; while ((m = re.exec(text))) { const w = m[0].toLowerCase(); if (STOP.has(w)) continue; out.push({ text: w, pos }); const s = stem(w); if (s !== w && w.length >= 4) out.push({ text: '+' + s, pos, stem: true }); pos++; } return out; }
+const SCHEMA = { title: { kind: 'text' }, cat: { kind: 'tag' }, brand: { kind: 'tag' }, price: { kind: 'numeric' } };
+const FIELD_NAMES = new Map(); const fieldId = n => { if (!FIELD_NAMES.has(n)) FIELD_NAMES.set(n, FIELD_NAMES.size); return FIELD_NAMES.get(n); };
+Object.keys(SCHEMA).forEach(fieldId);
+function tokensOf(field, value) { const k = SCHEMA[field].kind; if (k === 'text') return words(value).map(t => t.text); if (k === 'tag') return [...new Set(value.split(',').map(t => t.trim().toLowerCase()).filter(Boolean))].sort(); return []; }
+function canonical(v) { const n = Number(String(v).trim()); return String(v).trim() === '' || !Number.isFinite(n) ? null : n; }
+class Core { // Core<K, P>
+  constructor(kind, numeric) { this.kind = kind; this.numeric = numeric; this.slab = []; this.free = []; this.byValue = new Map(); }
+  size() { return this.byValue.size; }
+  id(v) { return this.byValue.has(v) ? this.byValue.get(v) : null; }
+  get(id) { const e = this.slab[id]; return e ? e.value : null; }
+  entry(id) { return this.slab[id] || null; }
+  ordered() { return [...this.byValue.keys()].sort((a, b) => this.numeric ? a - b : a < b ? -1 : a > b ? 1 : 0); }
+  add(v, rid, trace) { // TextDict::add / NumericDict::add: insert at count 0 if new, then add_record
+    let id = this.id(v); let fresh = false;
+    if (id === null) { fresh = true; if (this.free.length) { id = this.free.pop(); this.slab[id] = { value: v, count: 0, records: new Set() }; } else { id = this.slab.length; this.slab.push({ value: v, count: 0, records: new Set() }); } this.byValue.set(v, id); }
+    const e = this.slab[id]; if (!e.records.has(rid)) { e.records.add(rid); e.count++; }
+    if (trace) trace.push(`${this.kind}: ${fresh ? `<b>new entry</b> ValueId ${id}${this.free.length || id < this.slab.length - 1 ? ' (freed slot reused)' : ''} for <code>${esc(this.numeric ? fmtNum(v) : v)}</code>` : `entry ValueId ${id} <code>${esc(this.numeric ? fmtNum(v) : v)}</code>`}, count ${e.count}, RecordSet ${e.count === 1 ? 'One(' + rid + ')' : 'Many{' + [...e.records].sort((a, b) => a - b).join(',') + '}'}`);
+    return id;
+  }
+  remove(id, rid, trace) { const e = this.slab[id]; if (!e || !e.records.has(rid)) return; e.records.delete(rid); e.count--; if (trace) trace.push(`${this.kind}: ValueId ${id} <code>${esc(this.numeric ? fmtNum(e.value) : e.value)}</code> count ${e.count}${e.count === 0 ? `, <b>freed</b>: by_value entry removed, slot ${id} on the free list` : e.count === 1 ? ', RecordSet back to One' : ''}`); if (e.count === 0) { this.byValue.delete(e.value); this.slab[id] = null; this.free.push(id); } }
+}
+class Shard {
+  constructor(i) { this.i = i; this.keys = new Map(); this.records = []; this.free = []; this.live = new Set(); this.indexes = {}; for (const f in SCHEMA) this.indexes[f] = { dict: new Core(`dict[${f}]`, SCHEMA[f].kind === 'numeric'), present: new Set(), tokens: SCHEMA[f].kind === 'numeric' ? null : new Core(`tokens[${f}]`, false), length: 0 }; this.plain = new Core('plain', false); this.expires = new Map(); this.epoch = 0; }
+  nextId() { return this.free.length ? this.free[this.free.length - 1] : this.records.length; }
+  rec(rid) { return this.records[rid] || null; }
+  storedValue(f, vid) { const idx = this.indexes[f]; return idx ? idx.dict.get(vid) : this.plain.get(vid); }
+  // Shard::write (replace = true): sets = {field: rawValue}
+  write(key, sets, trace) {
+    const existing = this.keys.has(key) ? this.keys.get(key) : null; const rid = existing !== null ? existing : this.nextId();
+    const old = existing !== null ? this.rec(rid).fields : [];
+    trace.push(existing !== null ? `<code>keys</code> has the key: rid <b>${rid}</b>, old fields [${old.map(([f, v]) => `(${f},${v})`).join(' ')}]; compare old and new values` : `new key: <code>next_id()</code> = ${this.free.length ? `free.last() = <b>${rid}</b> (reused)` : `records.len() = <b>${rid}</b>`}, not consumed until commit`);
+    const target = []; // [fieldId, Keep(vid) | Set(val)]
+    const prepared = []; for (const f in sets) { const v = sets[f]; if (SCHEMA[f] && SCHEMA[f].kind === 'numeric') { const n = canonical(v); if (n === null) throw new Error(`prepare: "${v}" is not a finite number for numeric field ${f} → InvalidNumber, nothing mutated`); prepared.push([f, n]); } else prepared.push([f, v]); }
+    trace.push(`prepare: parsed ${prepared.filter(([f]) => SCHEMA[f] && SCHEMA[f].kind === 'numeric').length} number(s), resolved field ids ${prepared.filter(([f]) => FIELD_NAMES.has(f)).map(([f]) => `${f}→${fieldId(f)}`).join(', ')}${prepared.some(([f]) => !FIELD_NAMES.has(f)) ? '; new names kept aside: ' + prepared.filter(([f]) => !FIELD_NAMES.has(f)).map(([f]) => f).join(', ') : ''}`);
+    const known = prepared.filter(([f]) => FIELD_NAMES.has(f)), fresh = prepared.filter(([f]) => !FIELD_NAMES.has(f));
+    for (const [f, val] of known) { const fid = fieldId(f); const o = old.find(([of]) => of === fid); const same = o && this.storedValue(f, o[1]) === val; target.push([f, fid, same ? { keep: o[1] } : { set: val }]); if (same) trace.push(`<code>${f}</code>: same_value → Keep(ValueId ${o[1]}), no bitmap touched`); }
+    const added = []; const fields = [];
+    try {
+      for (const [f, fid, t] of target) {
+        if (t.keep !== undefined) { fields.push([fid, t.keep, f]); continue; }
+        const idx = this.indexes[f];
+        if (idx) { const vid = idx.dict.add(t.set, rid, trace); if (idx.tokens) { const toks = tokensOf(f, String(t.set)); for (const tk of toks) idx.tokens.add(tk, rid, trace); if (SCHEMA[f].kind === 'text') { const n = words(String(t.set)).filter(w => !w.stem).length; idx.length += n; trace.push(`tokens[${f}].length += ${n} words (BM25 average length)`); } } added.push([f, vid]); fields.push([fid, vid, f]); }
+        else { const vid = this.plain.add(t.set, rid, trace); added.push([f, vid]); fields.push([fid, vid, f]); }
+      }
+      for (const [f, v] of fresh) { const vid = this.plain.add(v, rid, trace); added.push([f, vid]); const fid = fieldId(f); trace.push(`intern <code>${f}</code> → FieldId ${fid} (only now: nothing below can fail)`); fields.push([fid, vid, f]); }
+    } catch (e) { for (const [f, vid] of added.reverse()) (this.indexes[f] ? this.indexes[f].dict : this.plain).remove(vid, rid); trace.push('<b>undo</b>: released what was acquired, newest first'); throw e; }
+    fields.sort((a, b) => a[0] - b[0]);
+    for (const [of, ov] of old) { if (!fields.some(([f, v]) => f === of && v === ov)) { const name = [...FIELD_NAMES].find(([, id]) => id === of)[0]; const idx = this.indexes[name]; if (idx) { const value = idx.dict.get(ov); const keep = fields.find(([f]) => f === of); const keptToks = keep ? new Set(tokensOf(name, String(idx.dict.get(keep[1])))) : new Set(); if (idx.tokens) for (const tk of tokensOf(name, String(value))) { if (!keptToks.has(tk)) idx.tokens.remove(idx.tokens.id(tk), rid, trace); else trace.push(`tokens[${name}]: <code>${esc(tk)}</code> kept, the new value has it too`); } if (SCHEMA[name].kind === 'text') idx.length -= words(String(value)).filter(w => !w.stem).length; idx.dict.remove(ov, rid, trace); idx.present.delete(rid); } else this.plain.remove(ov, rid, trace); } }
+    for (const [fid, , name] of fields) if (this.indexes[name]) this.indexes[name].present.add(rid);
+    const slot = rid; if (existing === null) { if (this.free.length && this.free[this.free.length - 1] === rid) this.free.pop(); this.keys.set(key, rid); this.live.add(rid); }
+    this.records[slot] = { key, fields: fields.map(([f, v]) => [f, v]) };
+    if (this.expires.delete(rid)) trace.push('clear_expiry: a plain write clears the TTL');
+    this.epoch++; trace.push(`commit: records[${rid}] = Record{key, [${fields.map(([f, v]) => `(${f},${v})`).join(' ')}]}, present bits set, live.insert(${rid}), epoch → ${this.epoch}`);
+    return rid;
+  }
+  delete(key, trace) { const rid = this.keys.get(key); if (rid === undefined) { trace.push('no such key in this shard: nothing changed, nothing logged'); return false; } const rec = this.rec(rid); for (const [fid, vid] of rec.fields) { const name = [...FIELD_NAMES].find(([, id]) => id === fid)[0]; const idx = this.indexes[name]; if (idx) { const v = idx.dict.get(vid); if (idx.tokens) for (const tk of tokensOf(name, String(v))) idx.tokens.remove(idx.tokens.id(tk), rid, trace); if (SCHEMA[name].kind === 'text') idx.length -= words(String(v)).filter(w => !w.stem).length; idx.dict.remove(vid, rid, trace); idx.present.delete(rid); } else this.plain.remove(vid, rid, trace); } this.records[rid] = null; this.keys.delete(key); this.live.delete(rid); this.free.push(rid); this.expires.delete(rid); this.epoch++; trace.push(`records[${rid}] = None, live.remove(${rid}), free.push(${rid}), epoch → ${this.epoch}`); return true; }
+  fieldsOf(rid) { const r = this.rec(rid); const out = {}; for (const [fid, vid] of r.fields) { const name = [...FIELD_NAMES].find(([, id]) => id === fid)[0]; out[name] = this.storedValue(name, vid); } return out; }
+}
+const SAMPLE = [
+  ['item:1', { title: 'red running shoes', cat: 'shoes', brand: 'nike', price: '30' }], ['item:2', { title: 'blue shoes', cat: 'shoes', brand: 'adidas', price: '20' }],
+  ['item:3', { title: 'red hat', cat: 'hats', brand: 'nike', price: '10' }], ['item:4', { title: 'green wool hat', cat: 'hats,winter', brand: 'acme', price: '15' }],
+  ['item:5', { title: 'running jacket', cat: 'jackets', brand: 'adidas', price: '60' }], ['item:6', { title: 'blue denim jacket', cat: 'jackets', brand: 'acme', price: '45' }],
+  ['item:7', { title: 'red socks', cat: 'socks', brand: 'nike', price: '5' }], ['item:8', { title: 'wool socks for winter', cat: 'socks,winter', brand: 'acme', price: '8' }],
+];
+const SEED = 0x1234567890abcdefn;
+let shards = [];
+function resetShards(n) { shards = Array.from({ length: n }, (_, i) => new Shard(i)); for (const [k, f] of SAMPLE) shards[shardOf(SEED, n, k)].write(k, f, []); shards.forEach(s => s.epoch = 0); }
+resetShards(2);
+function allRecords() { const out = []; for (const sh of shards) for (const [key, rid] of sh.keys) out.push({ key, rid, shard: sh.i, fields: sh.fieldsOf(rid) }); return out; }
+
+// ---------------------------------------------------------------- 4. write page
+function renderShardsView() {
+  $('#w-shards-view').innerHTML = shards.map(sh => {
+    const labels = []; for (const [k, rid] of sh.keys) labels[rid] = k; const size = sh.records.length;
+    let h = `<div class="card shard"><h4>Shard ${sh.i} <span class="muted">· records.len() ${size}, live ${sh.live.size}, free [${sh.free.join(',')}], epoch ${sh.epoch}</span></h4>`;
+    h += `<div class="small mono">keys: ${[...sh.keys].sort((a, b) => a[1] - b[1]).map(([k, r]) => `${esc(k)}→${r}`).join('  ') || '<span class="muted">∅</span>'}</div>`;
+    h += `<div class="small mono">records: ${sh.records.map((r, i) => r ? `[${i}] {${r.fields.map(([f, v]) => `(${f},${v})`).join('')}}` : `[${i}] None`).join(' ')}</div>`;
+    for (const f in SCHEMA) {
+      const idx = sh.indexes[f]; const dicts = [['dict', idx.dict]]; if (idx.tokens) dicts.push(['tokens', idx.tokens]);
+      for (const [label, core] of dicts) { if (!core.size()) continue; h += `<div style="margin-top:.45rem"><b class="small">${f}.${label}</b> <span class="muted small">(${core.size()} entries, slab ${core.slab.length}, free [${core.free.join(',')}]${label === 'tokens' && SCHEMA[f].kind === 'text' ? ', length ' + idx.length : ''})</span>`; for (const v of core.ordered()) { const id = core.id(v), e = core.entry(id); h += `<div class="cell-row"><span class="v mono" title="ValueId ${id}">${esc(core.numeric ? fmtNum(v) : v)}</span><span class="c">#${id} ×${e.count}</span><span class="c">${e.count === 1 ? 'One' : 'Many'}</span>${bits(e.records, size, labels)}</div>`; } h += '</div>'; }
+      h += `<div class="cell-row"><span class="v muted small">${f}.present</span><span class="c"></span><span class="c"></span>${bits(idx.present, size, labels)}</div>`;
+    }
+    if (sh.plain.size()) { h += `<div style="margin-top:.45rem"><b class="small">plain</b> <span class="muted small">(unindexed values, refcount only)</span>`; for (const v of sh.plain.ordered()) { const id = sh.plain.id(v), e = sh.plain.entry(id); h += `<div class="cell-row"><span class="v mono">${esc(v)}</span><span class="c">#${id} ×${e.count}</span></div>`; } h += '</div>'; }
+    return h + '</div>';
+  }).join('');
+}
+function doWrite() {
+  $('#w-error').textContent = ''; const n = Math.max(1, Math.min(4, +$('#w-shards').value || 2)); if (n !== shards.length) resetShards(n);
+  const key = $('#w-key').value; const sets = {}; for (const f of ['title', 'cat', 'brand', 'price']) { const v = $('#w-' + f).value; if (v.trim() !== '') sets[f] = v; }
+  const extra = $('#w-extra').value.trim(); if (extra.includes('=')) { const [k, v] = extra.split('=').map(s => s.trim()); if (k) sets[k] = v; }
+  const trace = []; const s = shardOf(SEED, shards.length, key); trace.push(`engine: <code>${esc(key)}</code> is admitted by index <b>shop</b> (prefix <code>item:</code>); collection shop, shard_of(seed, ${shards.length}, key) = <b>${s}</b>; gate ticket, write lock on shard ${s} only`);
+  try { shards[s].write(key, sets, trace); trace.push('log: LSN assigned under the shared log lock while the shard lock is held; entry encoded into the ring; release'); } catch (e) { $('#w-error').textContent = e.message; trace.push(`<span class="err">${esc(e.message)}</span>`); }
+  $('#w-steps').innerHTML = trace.map(t => `<li>${t}</li>`).join(''); renderShardsView();
+}
+$('#w-go').addEventListener('click', doWrite);
+$('#w-del').addEventListener('click', () => { const key = $('#w-key').value; const s = shardOf(SEED, shards.length, key); const trace = [`shard_of = ${s}; write lock`]; shards[s].delete(key, trace); $('#w-steps').innerHTML = trace.map(t => `<li>${t}</li>`).join(''); renderShardsView(); });
+$('#w-reset').addEventListener('click', () => { resetShards(Math.max(1, Math.min(4, +$('#w-shards').value || 2))); $('#w-steps').innerHTML = '<li>sample reloaded</li>'; renderShardsView(); });
+$('#w-shards').addEventListener('change', () => { resetShards(Math.max(1, Math.min(4, +$('#w-shards').value || 2))); renderShardsView(); });
+$('#w-steps').innerHTML = '<li class="muted">Press <b>insert</b>. The sample already holds item:2 as "blue shoes", so this write is an update: watch which values are kept, acquired and released.</li>';
+renderShardsView();
+
+// ---------------------------------------------------------------- 5. read page: parser + evaluate_checked
+function tokenize(q) { const toks = []; let i = 0; while (i < q.length) { const c = q[i]; if (/\s/.test(c)) { i++; continue; } if ('()|'.includes(c)) { toks.push({ t: c }); i++; continue; } if (c === '-') { toks.push({ t: 'not' }); i++; continue; } if (c === '*' && !/[A-Za-z0-9]/.test(q[i + 1] || '')) { toks.push({ t: 'all' }); i++; continue; } if (c === '@') { const m = /^@([A-Za-z0-9_.|]+):/.exec(q.slice(i)); if (!m) throw new Error(`"@" needs a field name and ":" at ${i}`); toks.push({ t: 'field', fields: m[1].split('|') }); i += m[0].length; continue; } if (c === '{') { const j = q.indexOf('}', i); if (j < 0) throw new Error('missing "}"'); toks.push({ t: 'tag', raw: q.slice(i + 1, j) }); i = j + 1; continue; } if (c === '[') { const j = q.indexOf(']', i); if (j < 0) throw new Error('missing "]"'); toks.push({ t: 'range', raw: q.slice(i + 1, j) }); i = j + 1; continue; } if (c === '"') { const j = q.indexOf('"', i + 1); if (j < 0) throw new Error('missing quote'); toks.push({ t: 'phrase', raw: q.slice(i + 1, j) }); i = j + 1; continue; } const m = /^[%*]?[A-Za-z0-9_\u00C0-\u024F]+[%*]?/.exec(q.slice(i)); if (!m) throw new Error(`unexpected "${c}" at ${i}`); toks.push({ t: 'word', raw: m[0] }); i += m[0].length; } return toks; }
+const textFields = Object.keys(SCHEMA).filter(f => SCHEMA[f].kind === 'text');
+function parse(q) {
+  const toks = tokenize(q); let p = 0; const peek = () => toks[p], next = () => toks[p++];
+  function orE(fields) { let l = andE(fields); while (peek() && peek().t === '|') { next(); const r = andE(fields); l = l.type === 'Or' ? { type: 'Or', kids: [...l.kids, r] } : { type: 'Or', kids: [l, r] }; } return l; }
+  function andE(fields) { const kids = []; while (peek() && peek().t !== '|' && peek().t !== ')') kids.push(unary(fields)); if (!kids.length) throw new Error('empty query (use *)'); return kids.length === 1 ? kids[0] : { type: 'And', kids }; }
+  function unary(fields) { if (peek().t === 'not') { next(); return { type: 'Not', kid: unary(fields) }; } return atom(fields); }
+  function wordNode(raw, fields) { if (raw.startsWith('%')) throw new Error(`fuzzy ${raw}: a Pattern::Fuzzy scan of the token dictionary (Levenshtein ≤ 3); not simulated here`); if (raw.startsWith('*')) throw new Error(`suffix/infix ${raw}: a Pattern scan over every token; not simulated here`); if (raw.endsWith('*')) { if (raw.length < 3) throw new Error('a prefix needs 2 characters'); return { type: 'Pattern', pattern: 'prefix', text: raw.slice(0, -1).toLowerCase(), fields: fields || textFields }; } return { type: 'Word', word: raw.toLowerCase(), fields: fields || textFields }; }
+  function atom(fields) { const tk = next(); if (!tk) throw new Error('unexpected end'); switch (tk.t) { case 'all': return { type: 'All' }; case '(': { const e = orE(fields); if (!peek() || next().t !== ')') throw new Error('missing ")"'); return e; } case 'word': return wordNode(tk.raw, fields); case 'phrase': return { type: 'Phrase', terms: tk.raw.toLowerCase().split(/\s+/).filter(Boolean), fields: fields || textFields }; case 'field': { for (const f of tk.fields) if (!SCHEMA[f]) throw new Error(`validate_fields: unknown field "${f}" → UnknownField before any shard is locked`); const nx = peek(); if (!nx) throw new Error('a field needs a term'); if (nx.t === 'tag') { next(); if (SCHEMA[tk.fields[0]].kind === 'numeric') throw new Error(`WrongFieldType: @${tk.fields[0]} is numeric`); const vals = nx.raw.split('|').map(s => s.trim().toLowerCase()).filter(Boolean); const pats = vals.filter(v => v.endsWith('*')); if (pats.length) return vals.length === 1 ? { type: 'Pattern', pattern: 'prefix', text: pats[0].slice(0, -1), fields: [tk.fields[0]] } : { type: 'Or', kids: vals.map(v => v.endsWith('*') ? { type: 'Pattern', pattern: 'prefix', text: v.slice(0, -1), fields: [tk.fields[0]] } : { type: 'Eq', field: tk.fields[0], value: v }) }; return vals.length === 1 ? { type: 'Eq', field: tk.fields[0], value: vals[0] } : { type: 'In', field: tk.fields[0], values: vals }; } if (nx.t === 'range') { next(); if (SCHEMA[tk.fields[0]].kind !== 'numeric') throw new Error(`WrongFieldType: @${tk.fields[0]} is not numeric`); const parts = nx.raw.trim().split(/\s+/); if (parts.length !== 2) throw new Error('a range is [lo hi]'); const b = s => { let ex = false; if (s.startsWith('(')) { ex = true; s = s.slice(1); } const n = s === '-inf' ? -Infinity : s === '+inf' || s === 'inf' ? Infinity : Number(s); if (Number.isNaN(n)) throw new Error(`"${s}" is not a number`); return { n, ex }; }; return { type: 'Range', field: tk.fields[0], min: b(parts[0]), max: b(parts[1]) }; } if (tk.fields.some(f => SCHEMA[f].kind !== 'text')) throw new Error(`words need a text field: @${tk.fields.find(f => SCHEMA[f].kind !== 'text')} is ${SCHEMA[tk.fields.find(f => SCHEMA[f].kind !== 'text')].kind}`); return atom(tk.fields); } case 'not': return { type: 'Not', kid: atom(fields) }; default: throw new Error(`unexpected "${tk.t}"`); } }
+  const tree = orE(null); if (p < toks.length) throw new Error(`unexpected "${toks[p].raw || toks[p].t}"`); return tree;
+}
+function treeHtml(n) { switch (n.type) { case 'All': return '<span class="node">All</span>'; case 'Word': return `<span class="node">Eq/tokens <b>${esc(n.word)}</b> in ${n.fields.join('|')}</span>`; case 'Pattern': return `<span class="node">Pattern(${n.pattern} <b>${esc(n.text)}</b>) in ${n.fields.join('|')}</span>`; case 'Phrase': return `<span class="node">Phrase <b>"${esc(n.terms.join(' '))}"</b></span>`; case 'Eq': return `<span class="node">Eq(${n.field}, <b>${esc(n.value)}</b>)</span>`; case 'In': return `<span class="node">In(${n.field}, {${n.values.map(esc).join(', ')}})</span>`; case 'Range': return `<span class="node">Range(${n.field}, ${n.min.ex ? '(' : '['}${n.min.n}, ${n.max.n}${n.max.ex ? ')' : ']'})</span>`; case 'Not': return `<span class="node op">Not</span>${treeHtml(n.kid)}`; default: return `<div style="border-left:2px solid var(--border);padding-left:.5rem;margin:.2rem 0"><span class="node op">${n.type}</span>${n.kids.map(k => '<div>' + treeHtml(k) + '</div>').join('')}</div>`; } }
+function evalNode(n, sh, trace, verbatim, hits) {
+  const union = sets => { const out = new Set(); for (const s of sets) for (const id of s) out.add(id); return out; };
+  switch (n.type) {
+    case 'All': trace.push(`All → live (borrowed): ${sh.live.size}`); return new Set(sh.live);
+    case 'Eq': { const idx = sh.indexes[n.field]; const core = idx.tokens || idx.dict; const id = core.id(SCHEMA[n.field].kind === 'numeric' ? canonical(n.value) : n.value); const set = id === null ? new Set() : core.entry(id).records; trace.push(`Eq: ${core.kind}.by_value.get(<code>${esc(n.value)}</code>) → ${id === null ? 'none' : `ValueId ${id}, RecordSet ${set.size === 1 ? 'One' : 'Many'}`} (${set.size}, borrowed)`); if (hits) (hits[n.field] = hits[n.field] || new Set()).add(n.value); return new Set(set); }
+    case 'In': { const idx = sh.indexes[n.field]; const core = idx.tokens || idx.dict; const sets = n.values.map(v => { const id = core.id(v); return id === null ? new Set() : core.entry(id).records; }); const out = union(sets); trace.push(`In: ${n.values.length} lookups in ${core.kind}, union_into (${sets.map(s => s.size).join(' ∪ ')}) = ${out.size}`); return out; }
+    case 'Word': { const forms = verbatim ? [n.word] : [n.word, '+' + stem(n.word)]; const sets = []; const parts = []; for (const f of n.fields) { const core = sh.indexes[f].tokens; for (const form of forms) { const id = core.id(form); if (id !== null) { sets.push(core.entry(id).records); parts.push(`${f}:<code>${esc(form)}</code>→${core.entry(id).records.size}`); if (hits) (hits[f] = hits[f] || new Set()).add(form); } } } const out = union(sets); trace.push(`word <code>${esc(n.word)}</code>${verbatim ? '' : ' (+ stem)'}: tokens lookups ${parts.join(', ') || 'none'} → ${out.size}`); return out; }
+    case 'Pattern': { const sets = []; let scanned = 0; for (const f of n.fields) { const core = sh.indexes[f].tokens; for (const v of core.ordered()) { if (v.startsWith('+')) continue; if (v < n.text) continue; if (!v.startsWith(n.text)) break; scanned++; sets.push(core.entry(core.id(v)).records); if (hits) (hits[f] = hits[f] || new Set()).add(v); } } const out = union(sets); trace.push(`Pattern prefix <code>${esc(n.text)}</code>: by_value.range(prefix..) visited ${scanned} entries → ${out.size}`); return out; }
+    case 'Range': { const core = sh.indexes[n.field].dict; let entries = 0; const sets = []; for (const v of core.ordered()) { const okLo = n.min.ex ? v > n.min.n : v >= n.min.n, okHi = n.max.ex ? v < n.max.n : v <= n.max.n; if (okLo && okHi) { entries++; sets.push(core.entry(core.id(v)).records); } } const out = union(sets); trace.push(`Range on ${core.kind}: by_value.range → ${entries} entries (${core.size()} distinct &lt; 4096, so no buckets) → ${out.size}`); return out; }
+    case 'Phrase': { const sets = n.terms.map(t => { const s = []; for (const f of n.fields) { const core = sh.indexes[f].tokens; const id = core.id(t); if (id !== null) s.push(core.entry(id).records); } return union(s); }); const cand = sets.length ? [...sets].sort((a, b) => a.size - b.size).reduce((a, b) => new Set([...a].filter(x => b.has(x)))) : new Set(); const out = new Set(); for (const rid of cand) { const fs = sh.fieldsOf(rid); for (const f of n.fields) { const ws = words(String(fs[f] || '')).filter(w => !w.stem); for (let i = 0; i + n.terms.length <= ws.length; i++) { let ok = true; for (let j = 0; j < n.terms.length; j++) if (ws[i + j].text !== n.terms[j]) { ok = false; break; } if (ok) { out.add(rid); break; } } } } trace.push(`Phrase: candidates = AND of term sets (${cand.size}); re-analyse each candidate's stored value for positions → ${out.size}`); if (hits) n.terms.forEach(t => n.fields.forEach(f => (hits[f] = hits[f] || new Set()).add(t))); return out; }
+    case 'Not': { const k = evalNode(n.kid, sh, trace, verbatim, null); const out = new Set([...sh.live].filter(id => !k.has(id))); trace.push(`Not: live − child = ${sh.live.size} − ${k.size} = ${out.size}`); return out; }
+    case 'And': { const sets = n.kids.map(k => evalNode(k, sh, trace, verbatim, hits)); const sorted = [...sets].sort((a, b) => a.size - b.size); let out = sorted[0]; let steps = [sorted[0].size]; for (let i = 1; i < sorted.length; i++) { if (!out.size) { trace.push('And: empty, stop'); break; } out = new Set([...out].filter(id => sorted[i].has(id))); steps.push(sorted[i].size); } trace.push(`And: ${sets.length} children, sorted by len (${steps.join(' ∩ ')}) → ${out.size}`); return out; }
+    case 'Or': { const sets = n.kids.map(k => evalNode(k, sh, trace, verbatim, hits)); const out = union(sets); trace.push(`Or: |= each child (${sets.map(s => s.size).join(' ∪ ')}) → ${out.size}`); return out; }
+  }
+}
+function wordNodes(n, acc = []) { if (n.type === 'Word' || n.type === 'Pattern' || n.type === 'Phrase') acc.push(n); if (n.kids) n.kids.forEach(k => wordNodes(k, acc)); return acc; }
+function bm25(matched, nodes, verbatim) {
+  const all = allRecords(); const N = all.length; let totalLen = 0; for (const sh of shards) totalLen += sh.indexes.title.length; const avg = totalLen / Math.max(1, N); const k1 = 1.2, b = 0.75;
+  const terms = []; for (const n of nodes) { if (n.type === 'Word') terms.push({ label: n.word, forms: new Set(verbatim ? [n.word] : [n.word, '+' + stem(n.word)]) }); else if (n.type === 'Phrase') n.terms.forEach(t => terms.push({ label: t, forms: new Set([t]) })); else { const forms = new Set(); for (const sh of shards) for (const v of sh.indexes.title.tokens.ordered()) if (!v.startsWith('+') && v.startsWith(n.text)) forms.add(v); terms.push({ label: n.text + '*', forms }); } }
+  const docTerms = r => words(String(r.fields.title || '')); const scores = new Map();
+  for (const r of matched) { const dt = docTerms(r); const len = dt.filter(t => !t.stem).length; let score = 0; const parts = []; for (const t of terms) { const f = new Set(dt.filter(x => t.forms.has(x.text)).map(x => x.pos)).size; if (!f) continue; const n = all.filter(x => docTerms(x).some(y => t.forms.has(y.text))).length; const idf = Math.log(1 + (N - n + 0.5) / (n + 0.5)); const tf = f * (k1 + 1) / (f + k1 * (1 - b + b * len / avg)); score += idf * tf; parts.push(`${esc(t.label)}: n=${n}, idf=${idf.toFixed(3)}, f=${f}, len=${len}, avg=${avg.toFixed(2)} → ${(idf * tf).toFixed(3)}`); } scores.set(r.key, { score, parts }); }
+  return { scores, N, avg };
+}
+function doSearch() {
+  $('#q-error').textContent = ''; let tree; try { tree = parse($('#q-str').value); } catch (e) { $('#q-error').textContent = 'error: ' + e.message; $('#q-tree').innerHTML = `<span class="node err">${esc(e.message)}</span>`; $('#q-shards').innerHTML = $('#q-merge').innerHTML = ''; $('#q-results').innerHTML = '<p class="muted">A query the index cannot answer fails with a clear error, never with a different answer.</p>'; return; }
+  $('#q-tree').innerHTML = treeHtml(tree); const verbatim = $('#q-verbatim').checked; const hits = {}; const matched = []; let html = '';
+  for (const sh of shards) { const trace = []; const ids = evalNode(tree, sh, trace, verbatim, hits); const due = new Set(); trace.push(`subtract due_bitmap(now) (${due.size}) and leaving marks (0)`); const labels = []; for (const [k, rid] of sh.keys) labels[rid] = k; for (const [key, rid] of sh.keys) if (ids.has(rid)) matched.push({ key, rid, shard: sh.i, fields: sh.fieldsOf(rid) }); html += `<div class="shard" style="margin-bottom:.4rem"><h4>shard ${sh.i} <span class="muted">(query_read via the gate; rayon par_iter)</span></h4><div class="muted">${trace.join('<br>')}</div><div>bitmap ${bits(ids, sh.records.length, labels)} (${ids.size})</div></div>`; }
+  $('#q-shards').innerHTML = html;
+  const nodes = wordNodes(tree); const sortField = $('#q-sort').value, dir = $('#q-dir').value; const off = Math.max(0, +$('#q-off').value || 0), lim = Math.max(0, +$('#q-lim').value || 0); let scored = null; let merge = `<p>total = Σ shard totals = <b>${matched.length}</b>.</p>`;
+  if (sortField) { const kind = SCHEMA[sortField].kind; const keyOf = r => kind === 'numeric' ? canonical(r.fields[sortField]) : String(r.fields[sortField] || '').toLowerCase(); matched.sort((a, b) => { const ka = keyOf(a), kb = keyOf(b); if (ka === kb || (ka === null && kb === null)) return a.key < b.key ? -1 : 1; if (ka === null || ka === undefined) return 1; if (kb === null || kb === undefined) return -1; const c = ka < kb ? -1 : 1; return dir === 'asc' ? c : -c; }); merge += `<p>sorted: each shard walked <code>dict[${sortField}].by_value</code> ${dir === 'asc' ? 'forward' : 'in reverse'}, intersecting each entry's RecordSet with its bitmap, emitting candidates (value, key, rid) up to offset+limit = ${off + lim}; k-way merge; ties by key; rows copied in a second read with epoch check.</p>`; }
+  else if (nodes.length) { scored = bm25(matched, nodes, verbatim); matched.sort((a, b) => { const d = scored.scores.get(b.key).score - scored.scores.get(a.key).score; return d || (a.key < b.key ? -1 : 1); }); merge += `<p>scored: <code>stats_of</code> merged ScoreStats over all shards first (N=${scored.N}, avg len ${scored.avg.toFixed(2)}, n per term); each shard built a ScoreTree and scored its matches; top-k merged best first, ties by key.</p>`; }
+  else { matched.sort((a, b) => a.key < b.key ? -1 : 1); merge += `<p>no sort, no word term: lazy page from the shards' bitmaps; order unspecified (shown by key).</p>`; }
+  merge += `<p>page: offset ${off}, limit ${lim} → rows ${off}…${Math.min(matched.length, off + lim) - 1}; project to the requested fields.</p>`; $('#q-merge').innerHTML = merge;
+  const page = matched.slice(off, off + lim); const forms = new Set(); for (const f in hits) for (const t of hits[f]) forms.add(t);
+  const hl = v => esc(String(v)).replace(/[A-Za-z0-9]+/g, w => { const l = w.toLowerCase(); return forms.has(l) || forms.has('+' + stem(l)) ? `<span class="mark">${w}</span>` : w; });
+  $('#q-results').innerHTML = page.length ? `<table><tr><th>#</th><th>key</th><th>shard / rid</th>${$('#q-scores').checked ? '<th>score</th>' : ''}<th>fields</th></tr>${page.map((r, i) => { const sc = scored && scored.scores.get(r.key); return `<tr><td>${off + i}</td><td><code>${esc(r.key)}</code></td><td>${r.shard} / ${r.rid}</td>${$('#q-scores').checked ? `<td>${sc ? `<b>${sc.score.toFixed(3)}</b><details><summary class="small">explain</summary><div class="small muted">${sc.parts.join('<br>')}</div></details>` : sortField ? '<span class="muted">(sort order)</span>' : '1'}</td>` : ''}<td>${Object.entries(r.fields).map(([k, v]) => `<span class="muted">${k}=</span>${SCHEMA[k] && SCHEMA[k].kind === 'text' ? hl(v) : esc(SCHEMA[k] && SCHEMA[k].kind === 'numeric' ? fmtNum(v) : v)}`).join(' · ')}</td></tr>`; }).join('')}</table>` : '<p class="muted">empty page</p>';
+}
+$('#q-go').addEventListener('click', doSearch); $('#q-str').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
+$$('.q-ex').forEach(b => b.addEventListener('click', () => { $('#q-str').value = b.textContent; doSearch(); }));
+['q-sort', 'q-dir', 'q-off', 'q-lim', 'q-verbatim', 'q-scores'].forEach(id => $('#' + id).addEventListener('change', doSearch)); doSearch();
+
+// ---------------------------------------------------------------- 6. numeric order key and buckets
+function orderKey(v) { const dv = new DataView(new ArrayBuffer(8)); dv.setFloat64(0, v === 0 ? 0 : v); let bits = dv.getBigUint64(0); return (bits >> 63n) === 1n ? (~bits) & M64 : bits | (1n << 63n); }
+function renderNumeric() {
+  const shift = +$('#n-shift').value; $('#n-shift-v').textContent = 'shift = ' + shift; const v = Number($('#n-val').value); if (!Number.isFinite(v)) { $('#n-out').innerHTML = '<span class="err">Number::parse refuses NaN and ±inf: the write fails with InvalidNumber</span>'; return; }
+  const dv = new DataView(new ArrayBuffer(8)); dv.setFloat64(0, v); const raw = dv.getBigUint64(0); const key = orderKey(v); const fine = key >> BigInt(shift);
+  const bin = x => x.toString(2).padStart(64, '0'); const show = (s, hi) => `<b>${s.slice(0, 1)}</b><i>${s.slice(1, 12)}</i><u>${s.slice(12, 64 - hi)}</u>${s.slice(64 - hi)}`;
+  const fromKey = k => { const b = (k >> 63n) === 1n ? k & ((1n << 63n) - 1n) : (~k) & M64; const d2 = new DataView(new ArrayBuffer(8)); d2.setBigUint64(0, b); return d2.getFloat64(0); };
+  $('#n-out').innerHTML = `<dl class="kv"><dt>f64 bits</dt><dd class="bitrow">${show(bin(raw), shift)} <span class="muted small">(sign · exponent · mantissa)</span></dd><dt>order_key</dt><dd class="bitrow">${show(bin(key), shift)} <span class="muted small">= ${hex(key)}; low ${shift} bits (plain) are dropped</span></dd><dt>fine bucket id</dt><dd class="mono">key &gt;&gt; ${shift} = <b>${fine}</b> (u32); this bucket spans ${fmtNum(fromKey(fine << BigInt(shift)))} … ${fmtNum(fromKey(((fine + 1n) << BigInt(shift)) - 1n))}</dd><dt>level 1 id</dt><dd class="mono">fine &gt;&gt; 4 = <b>${fine >> 4n}</b> (16 fine buckets)</dd><dt>level 2 id</dt><dd class="mono">fine &gt;&gt; 8 = <b>${fine >> 8n}</b> (256 fine buckets)</dd><dt>levels[l][id]</dt><dd>a <code>RoaringBitmap</code> per id at each level; <code>add</code> inserts the record in all three, <code>release</code> removes it unless <code>extra[(id, record)]</code> says another value of the record still lies there</dd></dl>`;
+}
+['n-val', 'n-shift'].forEach(id => $('#' + id).addEventListener('input', renderNumeric)); renderNumeric();
+
+// ---------------------------------------------------------------- 7. aggregation
+function evalExpr(src, row) { const toks = src.match(/@[A-Za-z_][A-Za-z0-9_]*|\d+(\.\d+)?|>=|<=|==|!=|[-+*/()<>]/g) || []; let p = 0; const val = n => { if (n.startsWith('@')) { const r = row.find(c => c[0] === n.slice(1)); if (!r) throw new Error(`no field ${n} in the row`); const v = Number(r[1]); if (Number.isNaN(v)) throw new Error(`${n} is not a number`); return v; } return Number(n); }; function cmp() { let l = add(); while (['>', '<', '>=', '<=', '==', '!='].includes(toks[p])) { const op = toks[p++]; const r = add(); l = ({ '>': l > r, '<': l < r, '>=': l >= r, '<=': l <= r, '==': l === r, '!=': l !== r })[op] ? 1 : 0; } return l; } function add() { let l = mul(); while (toks[p] === '+' || toks[p] === '-') { const op = toks[p++]; const r = mul(); l = op === '+' ? l + r : l - r; } return l; } function mul() { let l = unit(); while (toks[p] === '*' || toks[p] === '/') { const op = toks[p++]; const r = unit(); l = op === '*' ? l * r : l / r; } return l; } function unit() { const t = toks[p++]; if (t === undefined) throw new Error('incomplete expression'); if (t === '(') { const v = cmp(); if (toks[p++] !== ')') throw new Error('missing ")"'); return v; } if (t === '-') return -unit(); return val(t); } const v = cmp(); if (p < toks.length) throw new Error(`unexpected "${toks[p]}"`); return v; }
+function doAggregate() {
+  $('#a-error').textContent = ''; let tree; try { tree = parse($('#a-q').value); } catch (e) { $('#a-error').textContent = 'error: ' + e.message; return; }
+  const groupFields = $('#a-group').value.split(','); const reds = $$('.a-red:checked').map(c => c.value);
+  const acc = () => ({ count: 0, n: 0, sum: 0, min: Infinity, max: -Infinity, mean: 0, m2: 0, distinct: new Set() });
+  const addVal = (a, p) => { a.n++; a.sum += p; a.min = Math.min(a.min, p); a.max = Math.max(a.max, p); const d = p - a.mean; a.mean += d / a.n; a.m2 += d * (p - a.mean); };
+  const mergeAcc = (a, b) => { const n = a.n + b.n; if (n) { const d = b.mean - a.mean; a.m2 = a.m2 + b.m2 + d * d * a.n * b.n / n; a.mean = (a.mean * a.n + b.mean * b.n) / n; } a.n = n; a.count += b.count; a.sum += b.sum; a.min = Math.min(a.min, b.min); a.max = Math.max(a.max, b.max); b.distinct.forEach(x => a.distinct.add(x)); };
+  const keyOf = fs => groupFields.map(f => fs[f] === undefined ? null : SCHEMA[f].kind === 'tag' ? String(fs[f]).split(',')[0].trim().toLowerCase() : fs[f]);
+  const partials = shards.map(sh => { const ids = evalNode(tree, sh, [], false, null); const g = new Map(); let visited = 0; for (const rid of ids) { const fs = sh.fieldsOf(rid); const k = JSON.stringify(keyOf(fs)); let a = g.get(k); if (!a) { a = acc(); a.key = keyOf(fs); g.set(k, a); } a.count++; const p = canonical(fs.price ?? ''); if (p !== null) addVal(a, p); if (fs.brand) a.distinct.add(String(fs.brand).toLowerCase()); if (reds.some(r => r !== 'COUNT') || groupFields.length > 1) visited++; } return { sh, g, matches: ids.size, visited }; });
+  const label = k => k.map(v => v === null ? '<i class="muted">None</i>' : esc(v)).join(', ');
+  const cols = { COUNT: 'count', SUM: 'sum (ExactSum)', AVG: 'n, sum → avg', MIN: 'min', MAX: 'max', STDDEV: 'mean, m2 → stddev', COUNT_DISTINCT: 'distinct' };
+  const cell = (a, r) => ({ COUNT: a.count, SUM: fmtNum(a.sum), AVG: a.n ? `${a.n}, ${fmtNum(a.sum)} → ${fmtNum(a.sum / a.n)}` : '—', MIN: a.n ? fmtNum(a.min) : '—', MAX: a.n ? fmtNum(a.max) : '—', STDDEV: a.n ? `${fmtNum(a.mean)}, ${fmtNum(a.m2)} → ${fmtNum(Math.sqrt(a.m2 / a.n))}` : '—', COUNT_DISTINCT: a.distinct.size })[r];
+  const tbl = g => `<table><tr><th>${groupFields.join(', ')}</th>${reds.map(r => `<th>${cols[r]}</th>`).join('')}</tr>${[...g.values()].map(a => `<tr><td>${label(a.key)}</td>${reds.map(r => `<td>${cell(a, r)}</td>`).join('')}</tr>`).join('')}</table>`;
+  $('#a-partials').innerHTML = partials.map(p => `<div class="shard" style="margin-bottom:.4rem"><h4>shard ${p.sh.i}: ${p.matches} matches → ${p.g.size} partial groups <span class="muted">(${groupFields.length === 1 && !reds.some(r => r !== 'COUNT') ? 'dictionary walk ∩ bitmap: 0 records visited' : p.visited + ' records visited for the reducers'})</span></h4>${p.g.size ? tbl(p.g) : '<span class="muted">no matches</span>'}</div>`).join('');
+  const merged = new Map(); for (const p of partials) for (const [k, a] of p.g) { let m = merged.get(k); if (!m) { m = acc(); m.key = a.key; merged.set(k, m); } mergeAcc(m, a); }
+  $('#a-merged').innerHTML = `<p>${merged.size} groups: counts and n add, ExactSum partials merge, min/max combine, avg = sum/n, Welford (mean, m2) combine with the parallel formula, distinct sets union.</p>${merged.size ? tbl(merged) : ''}`;
+  let rows = [...merged.values()].map(a => { const row = groupFields.map((f, i) => [f, a.key[i]]); for (const r of reds) { if (r === 'COUNT') row.push(['n', a.count]); if (r === 'SUM') row.push(['total', a.sum]); if (r === 'AVG') row.push(['avg', a.n ? a.sum / a.n : null]); if (r === 'MIN') row.push(['min', a.n ? a.min : null]); if (r === 'MAX') row.push(['max', a.n ? a.max : null]); if (r === 'STDDEV') row.push(['stddev', a.n ? Math.sqrt(a.m2 / a.n) : null]); if (r === 'COUNT_DISTINCT') row.push(['brands', a.distinct.size]); } return row; });
+  const steps = [];
+  try { const ap = $('#a-apply').value.trim(); if (ap) { const [expr, name] = ap.split('→').map(s => s.trim()); if (!name) throw new Error('apply needs "expr → name"'); rows = rows.map(r => [...r, [name, evalExpr(expr, r)]]); steps.push(`apply <code>${esc(expr)}</code> → <code>${esc(name)}</code>`); } const fl = $('#a-filter').value.trim(); if (fl) { const b = rows.length; rows = rows.filter(r => evalExpr(fl, r) !== 0); steps.push(`filter <code>${esc(fl)}</code>: ${b} → ${rows.length}`); } const so = $('#a-sort').value.trim(); if (so) { const m = /^@?([A-Za-z_][A-Za-z0-9_]*)\s*(asc|desc)?$/i.exec(so); if (!m) throw new Error('sort_by is "@name asc|desc"'); const f = m[1], d = (m[2] || 'asc').toLowerCase(); rows.sort((a, b) => { const va = (a.find(c => c[0] === f) || [])[1], vb = (b.find(c => c[0] === f) || [])[1]; if (va === vb) return 0; if (va == null) return 1; if (vb == null) return -1; const c = va < vb ? -1 : 1; return d === 'asc' ? c : -c; }); steps.push(`sort_by <code>@${esc(f)}</code> ${d}`); } const lim = Math.max(0, +$('#a-limit').value || 0); const b = rows.length; rows = rows.slice(0, lim); steps.push(`limit ${lim}: ${b} → ${rows.length}`); }
+  catch (e) { $('#a-error').textContent = 'error: ' + e.message; steps.push(`<span class="err">${esc(e.message)}</span>`); }
+  $('#a-steps').innerHTML = `<ol class="steps">${steps.map(s => `<li>${s}</li>`).join('')}</ol>`;
+  $('#a-result').innerHTML = rows.length ? `<table><tr>${rows[0].map(c => `<th>${esc(c[0])}</th>`).join('')}</tr>${rows.map(r => `<tr>${r.map(c => `<td>${c[1] == null ? '<i class="muted">None</i>' : typeof c[1] === 'number' ? fmtNum(c[1]) : esc(c[1])}</td>`).join('')}</tr>`).join('')}</table>` : '<p class="muted">no rows</p>';
+}
+$('#a-go').addEventListener('click', doAggregate); ['a-q', 'a-group', 'a-apply', 'a-filter', 'a-sort', 'a-limit'].forEach(id => $('#' + id).addEventListener('change', doAggregate)); $$('.a-red').forEach(c => c.addEventListener('change', doAggregate)); doAggregate();
+
+// ---------------------------------------------------------------- 8. gate simulator
+function schedule(seq) {
+  // arrivals one per tick, in order. Rules from lock.rs: a write takes a ticket at arrival and waits for the reads that arrived
+  // before it; a read that arrives while writes hold tickets waits until those writes end; a snapshot is a read that holds the
+  // lock for long, and reads arriving during it join it (read_recursive) even if a write waits.
+  const jobs = seq.map((s, i) => ({ i, kind: s[0], dur: Math.max(1, +s.slice(1) || 1), arrive: i, start: null, end: null }));
+  const notes = [];
+  for (let t = 0; t < 200; t++) {
+    const running = jobs.filter(j => j.start !== null && j.end > t); const lockW = running.some(j => j.kind === 'W'); const snap = running.find(j => j.kind === 'S');
+    for (const j of jobs) {
+      if (j.arrive > t || j.start !== null) continue;
+      if (j.kind === 'W') { const earlierReads = jobs.filter(o => o.kind !== 'W' && o.arrive < j.arrive && (o.start === null || o.end > t)); const earlierWrites = jobs.filter(o => o.kind === 'W' && o.arrive < j.arrive && (o.start === null || o.end > t)); if (!earlierReads.length && !earlierWrites.length && !running.length) { j.start = t; j.end = t + j.dur; running.push(j); if (t > j.arrive) { const waitedReads = jobs.some(o => o.kind !== 'W' && o.arrive < j.arrive && o.end > j.arrive), waitedWrites = jobs.some(o => o.kind === 'W' && o.arrive < j.arrive && o.end > j.arrive); notes.push(`W@${j.arrive} waited ${t - j.arrive} tick(s) for ${waitedReads && waitedWrites ? 'the reads that arrived before it and the earlier writes' : waitedReads ? 'the reads that arrived before it' : 'the earlier writes (one write lock at a time)'}; later reads did not delay it`); } } }
+      else { if (snap && snap.start <= t) { j.start = t; j.end = t + j.dur; running.push(j); if (jobs.some(o => o.kind === 'W' && o.start === null && o.arrive < t)) notes.push(`${j.kind}@${j.arrive} joined the snapshot's read lock (read_recursive) although a write is waiting`); continue; } const ticketed = jobs.filter(o => o.kind === 'W' && o.arrive < j.arrive && (o.start === null || o.end > t)); if (!ticketed.length && !lockW) { j.start = t; j.end = t + j.dur; running.push(j); if (t > j.arrive) notes.push(`${j.kind}@${j.arrive} waited ${t - j.arrive} tick(s) for the writes that held tickets when it arrived`); } }
+    }
+    if (jobs.every(j => j.start !== null)) break;
+  }
+  return { jobs, notes };
+}
+function renderLock() {
+  const seq = $('#l-seq').value.trim().split(/\s+/).filter(s => /^[RWS]\d*$/i.test(s)).map(s => s.toUpperCase()); if (!seq.length) return;
+  const { jobs, notes } = schedule(seq); const span = Math.max(...jobs.map(j => j.end)) + 1; const px = 100 / span;
+  $('#l-lanes').innerHTML = `<div class="lane"><div class="muted small">tick</div><div class="mono small">${Array.from({ length: span }, (_, i) => `<span style="display:inline-block;width:${px}%">${i}</span>`).join('')}</div>${jobs.map(j => `<div><code>${j.kind}${j.dur}</code> <span class="muted small">@${j.arrive}</span></div><div class="bar"><div class="seg wait" style="left:${j.arrive * px}%;width:${(j.start - j.arrive) * px}%">${j.start > j.arrive ? 'waits' : ''}</div><div class="seg ${j.kind.toLowerCase()}" style="left:${j.start * px}%;width:${j.dur * px}%">${j.kind === 'W' ? 'write lock' : j.kind === 'S' ? 'snapshot read' : 'read'}</div></div>`).join('')}</div>`;
+  $('#l-notes').innerHTML = (notes.length ? notes : ['nobody waited']).map(n => `<li>${n}</li>`).join('');
+}
+$('#l-go').addEventListener('click', renderLock); $('#l-seq').addEventListener('keydown', e => { if (e.key === 'Enter') renderLock(); }); $$('.l-ex').forEach(b => b.addEventListener('click', () => { $('#l-seq').value = b.textContent; renderLock(); })); renderLock();
+
+// ---------------------------------------------------------------- 9. expiry + snapshot
+const EXP = [{ key: 'session:a', from: 0, ttl: 30 }, { key: 'session:b', from: 10, ttl: 45 }, { key: 'item:1', from: 5, ttl: null }, { key: 'promo:x', from: 20, ttl: 0 }, { key: 'cache:q1', from: 40, ttl: 60 }, { key: 'cache:q2', from: 70, ttl: 20 }];
+function renderExpiry() {
+  const now = +$('#e-clock').value; $('#e-now').textContent = `now = +${now}s`; const W = $('#e-timeline').clientWidth || 500;
+  $('#e-timeline').innerHTML = EXP.map((r, i) => { const end = r.ttl === null ? 120 : r.from + r.ttl; const gone = r.ttl !== null && now >= end; return `<div class="rec ${gone ? 'gone' : ''}" style="left:${r.from / 120 * W}px;width:${Math.max(4, (end - r.from) / 120 * W)}px;top:${i * 11}px">${r.key}</div>`; }).join('') + `<div class="now" style="left:${now / 120 * W}px"></div>`;
+  const queue = EXP.filter(r => r.ttl !== null && now >= r.from).map(r => ({ at: r.from + r.ttl, key: r.key })).sort((a, b) => a.at - b.at);
+  $('#e-table').innerHTML = `<div class="small mono">queue (front first): ${queue.map(q => `(${q.at}s, ${q.key})${q.at <= now ? '<span class="pill bad">due</span>' : ''}`).join(' ') || '∅'}</div><div class="small muted">due(now) = take_while(at ≤ ${now}) = {${queue.filter(q => q.at <= now).map(q => q.key).join(', ')}}: subtracted from every filter bitmap; removed by the next tick or the next write to this shard.</div>`;
+}
+$('#e-clock').addEventListener('input', renderExpiry); window.addEventListener('resize', renderExpiry); renderExpiry();
+const SNAP = [
+  ['header', '"RATSNAP\\0" (8) | format version u32 | base LSN u64 | tag | collection count u32', 'Magic and version (3; 1 and 2 still load). The <b>base LSN</b> is the log\'s newest LSN when the set of collections was fixed: the snapshot holds exactly the collections that existed then. The <b>tag</b> is bytes the owner chose via <code>SnapshotTag</code>; the server stores the history its data belongs to, read at the same moment as the base LSN, so a restarted pod knows whether it can resume from its LSN or needs a full sync.'],
+  ['collection', 'name | hash seed u64 | field count u32 | (field name | field type)* | shard count u32 | shard*', 'The <b>seed</b> and <b>shard count</b> are what <code>shard_of</code> needs, so a restore can place any key, even one never stored. Field types: 0 text, 1 numeric, 2 tag (separator u8, flags u8), 3 tag with an analyzer (its bytes follow). No dictionary, bitmap or bucket is written: they are rebuilt by inserting the records at load, through the bulk-build path.'],
+  ['shard', 'LSN u64 | record count u64 | record* | CRC-32 of the shard\'s bytes u32', 'Read under this shard\'s read lock, so a snapshot pauses writes to one shard at a time and never pauses reads (they join it). The shard <b>LSN</b> is the newest at the moment it was read: the shard holds every change up to it and none after; the server uses it to know which log entries to replay on top. A per-shard CRC detects damage at load; <code>Database::open</code> then falls back to the newest intact older file.'],
+  ['record', 'key | expiry u64 (ms since epoch, u64::MAX = none) | field count u32 | (field name | value)*', 'Every stored field, indexed or not; values are bytes, numbers in canonical form. Expiry is <b>absolute</b>, so a record already expired when the file loads is simply dropped. Strings and byte values are a u32 length followed by the bytes.'],
+  ['trailer', 'CRC-32 of every byte before it u32', 'Whole-file checksum. Files are <code>snapshot-&lt;20 digits&gt;.rsnap</code>, larger is newer. Written as <code>.tmp</code>, flushed, fsynced, renamed; leftover <code>.tmp</code> files are removed at the start of each write. A snapshot written while a full sync is loading is marked incomplete: a pod restarting from it drops its data and starts empty.'],
+];
+let selSnap = 0;
+function renderSnap() { $('#snap').innerHTML = SNAP.map((b, i) => `<div class="blk ${i === selSnap ? 'sel' : ''}" data-i="${i}"><b>${b[0]}</b><div class="mono">${esc(b[1])}</div></div>`).join(''); $$('#snap .blk').forEach(el => el.addEventListener('click', () => { selSnap = +el.dataset.i; renderSnap(); })); $('#snap-detail').innerHTML = `<h3 style="margin-top:0">${SNAP[selSnap][0]}</h3><p class="small">${SNAP[selSnap][2]}</p>`; }
+renderSnap();
+
+// ---------------------------------------------------------------- 10. cluster
+const cluster = { P: 3, R: 3, parts: [], hot: null, log: [] };
+function initCluster() {
+  cluster.P = +$('#c-p').value; cluster.R = +$('#c-r').value;
+  cluster.parts = Array.from({ length: cluster.P }, (_, i) => ({ i, term: 1, generation: 0, lsn: 100 + i * 37, master: 0, pods: Array.from({ length: cluster.R }, (_, j) => ({ j, up: true, lsn: 100 + i * 37, inSync: true })) }));
+  $('#c-p-v').textContent = `P = ${cluster.P}`; $('#c-r-v').textContent = `R = ${cluster.R}`;
+  cluster.log = [`${cluster.P} partition(s) × ${cluster.R} pod(s); pod 0 of each took the Lease first: term 1, generation 0`]; renderCluster(); routeKey();
+}
+function elect(part) {
+  const was = part.master; if (part.pods[was] && part.pods[was].up) return; const cand = part.pods.filter(p => p.up && p.inSync);
+  if (!cand.length) { part.master = -1; cluster.log.push(`partition ${part.i}: no in-sync pod is up → nobody may lead (an out-of-sync pod may not take the lease); writes fail UNAVAILABLE. Were every pod lost, after --orphan-restore-ms the first pod back from a local snapshot would lead and raise the generation (reason restore).`); return; }
+  const next = cand[0]; part.master = next.j; part.term++; part.generation++;
+  cluster.log.push(`partition ${part.i}: pod ${was} stopped renewing; within the 10 s lease pod <b>${next.j}</b> (in sync at last contact) acquires it → <b>term ${part.term}</b>, <b>generation ${part.generation}</b> (failover). Streams and reports of term ${part.term - 1} are refused.`);
+  part.pods.forEach(p => { if (p.j !== next.j && p.up) { p.inSync = p.lsn <= next.lsn; if (!p.inSync) cluster.log.push(`partition ${part.i}: pod ${p.j} holds LSNs past the new master's → full sync, serves nothing until complete`); } });
+}
+function renderCluster() {
+  $('#c-parts').innerHTML = cluster.parts.map(pt => `<div class="part ${cluster.hot === pt.i || cluster.hot === 'all' ? 'hot' : ''}"><h4><span>partition ${pt.i}</span><span class="muted small">term ${pt.term} · gen ${pt.generation} · LSN ${pt.lsn}</span></h4><div class="pods">${pt.pods.map(p => `<div class="pod ${!p.up ? 'down' : p.j === pt.master ? 'master' : 'replica'}" data-p="${pt.i}" data-j="${p.j}">pod ${p.j}<br><span class="pill ${!p.up ? 'bad' : p.j === pt.master ? 'master' : p.inSync ? 'replica' : 'warn'}">${!p.up ? 'down' : p.j === pt.master ? 'master' : p.inSync ? 'in sync' : 'syncing'}</span><br><span class="muted">LSN ${p.lsn}</span></div>`).join('')}</div><div class="small muted" style="margin-top:.4rem">Lease <code>rations-p${pt.i}-leader</code></div></div>`).join('');
+  $$('#c-parts .pod').forEach(el => el.addEventListener('click', () => { const pt = cluster.parts[+el.dataset.p], pod = pt.pods[+el.dataset.j]; pod.up = !pod.up; if (!pod.up) { cluster.log.push(`pod ${pod.j} of partition ${pt.i} killed`); if (pod.j === pt.master) elect(pt); else cluster.log.push(`partition ${pt.i}: ${pt.pods.filter(p => p.up && p.j !== pt.master && p.inSync).length} in-sync replica(s) left for ALL acks`); } else { pod.lsn = pt.lsn; pod.inSync = true; cluster.log.push(`pod ${pod.j} of partition ${pt.i} restarts: loads its newest local snapshot (shard LSNs + history tag), resumes from its LSN as a replica if its data is a prefix of the master's history, else full-syncs`); if (pt.master === -1) elect(pt); } renderCluster(); renderClusterLog(); })); renderClusterLog();
+}
+function renderClusterLog() { $('#c-log').innerHTML = cluster.log.slice(-12).map(l => `<li>${l}</li>`).join(''); }
+function routeKey() { const key = $('#c-key').value; const crc = crc32(key), slot = crc % SLOTS, part = slot % cluster.P; $('#c-route').innerHTML = `<dt>key</dt><dd><code>${esc(key)}</code></dd><dt>slot</dt><dd class="mono">crc32 ${crc} mod 5040 = <b>${slot}</b></dd><dt>partition</dt><dd class="mono">table[${slot}] = ${slot} mod ${cluster.P} = <b>${part}</b></dd>`; cluster.hot = part; renderCluster(); return part; }
+function clusterWrite() {
+  const part = routeKey(); const pt = cluster.parts[part]; const acks = $('#c-acks').value; const log = cluster.log;
+  log.push(`client → any ready pod: HashSet(<code>${esc($('#c-key').value)}</code>), acks ${acks}`);
+  if (pt.master === -1) { log.push(`router: partition ${part} has no master → UNAVAILABLE; client retries after the election`); renderClusterLog(); return; }
+  pt.lsn++; pt.pods[pt.master].lsn = pt.lsn; const replicas = pt.pods.filter(p => p.up && p.j !== pt.master);
+  log.push(`router: tries the pod of partition ${part} that answered last; a replica would answer FAILED_PRECONDITION; the master, pod ${pt.master}, accepts (forwarded calls carry a metadata key and are never forwarded again)`);
+  log.push(`master: shard_of(key) inside its Database, write under that shard's lock, <b>LSN ${pt.lsn}</b> under the log lock; entry appended to the ring buffer`);
+  if (acks === 'NONE') log.push('acks NONE: replied once the master had the request; a memory-guard refusal would not be reported');
+  if (acks === 'LEADER') log.push(`acks LEADER: reply now; replicas pull entries after their applied LSN and reach ${pt.lsn}`);
+  replicas.forEach(r => { if (r.inSync) r.lsn = pt.lsn; });
+  if (acks === 'ALL') { const ins = replicas.filter(r => r.inSync); log.push(ins.length || cluster.R === 1 ? `acks ALL: ${ins.length} in-sync replica(s) reported LSN ${pt.lsn} → reply (NOT_ENOUGH_REPLICAS if min_insync_replicas were above ${ins.length + 1})` : 'acks ALL: no in-sync replica up → NOT_ENOUGH_REPLICAS (the write is applied on the master)'); }
+  log.push(`response carries generation ${pt.generation} of partition ${part}`); renderCluster();
+}
+function clusterQuery() { cluster.hot = 'all'; const log = cluster.log; log.push('client → any pod: Search(shop, …)'); log.push(`that pod fans QueryParts out to all ${cluster.P} partitions (masters, or in-sync replicas with REPLICA_OK); each partition runs the collection query over its shards`); const down = cluster.parts.filter(p => p.master === -1); if (down.length) log.push(`partition ${down.map(p => p.i).join(', ')} cannot answer → UNAVAILABLE, client retries`); else log.push('merge: ScoreStats added before scoring (scores independent of P); sorted candidates k-way merged, ties by key; group partials merged exactly; a page token lets each partition supply one page'); renderCluster(); }
+$('#c-p').addEventListener('input', initCluster); $('#c-r').addEventListener('input', initCluster); $('#c-key').addEventListener('input', routeKey); $('#c-write').addEventListener('click', clusterWrite); $('#c-query').addEventListener('click', clusterQuery);
+$('#c-heal').addEventListener('click', () => { cluster.parts.forEach(pt => { pt.pods.forEach(p => { if (!p.up) { p.up = true; p.lsn = pt.lsn; p.inSync = true; } }); if (pt.master === -1) elect(pt); }); cluster.log.push('all pods back'); renderCluster(); });
+initCluster();
+</script>
+</body>
+</html>
