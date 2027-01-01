@@ -84,11 +84,12 @@ pub struct ServerConfig {
 
     /// Milliseconds a lease lasts after its last renewal: a master that cannot renew in
     /// that time stops writing and a replica takes over.
-    #[arg(long, env = "RATIONS_LEASE_DURATION_MS", default_value_t = 10_000)]
+    #[arg(long, env = "RATIONS_LEASE_DURATION_MS", default_value_t = 2_000)]
     pub lease_duration_ms: u64,
 
-    /// Milliseconds between lease renewals (and between a replica's looks at the lease).
-    #[arg(long, env = "RATIONS_LEASE_RENEW_MS", default_value_t = 2_000)]
+    /// Milliseconds between lease renewals (and between a replica's looks at the lease, which it
+    /// also looks at when it runs out).
+    #[arg(long, env = "RATIONS_LEASE_RENEW_MS", default_value_t = 500)]
     pub lease_renew_ms: u64,
 
     /// Deprecated with the S3 sink. Milliseconds a partition may have no master that any pod may take (the master died
@@ -622,8 +623,8 @@ mod tests {
         let config = ServerConfig::parse_from(["rations-server", "--node-name=pod-1"]);
         assert_eq!(config.election, ElectionMode::None);
         let timing = config.election_config().unwrap();
-        assert_eq!(timing.lease_duration, Duration::from_secs(10));
-        assert_eq!(timing.renew_interval, Duration::from_secs(2));
+        assert_eq!(timing.lease_duration, Duration::from_secs(2));
+        assert_eq!(timing.renew_interval, Duration::from_millis(500));
         assert_eq!(config.advertise_addr(), "pod-1:50051");
         let set = ServerConfig::parse_from([
             "rations-server",
@@ -643,7 +644,7 @@ mod tests {
             Duration::from_secs(6)
         );
         // Renewing as slowly as the lease lasts would lose a healthy master's lease.
-        let bad = ServerConfig::parse_from(["rations-server", "--lease-renew-ms=10000"]);
+        let bad = ServerConfig::parse_from(["rations-server", "--lease-renew-ms=2000"]);
         assert!(bad.election_config().is_err());
         // Elections and a fixed master are exclusive.
         assert!(ServerConfig::try_parse_from([

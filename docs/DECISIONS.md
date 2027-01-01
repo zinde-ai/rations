@@ -1040,7 +1040,7 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   write window of that renewal ends; a verdict that names the last renewal of the lease counts however old it is. After
   its window a master acknowledges no `ALL` write by dropping a silent replica. Reason: a pod counts the lease from when
   it first saw the renewal, so by the end of it the last verdict of a dead master can be older than `replica_lag_max`
-  (both 10 s by default), and the partition would get no automatic failover. Keeping every verdict without the master's
+  (only if the lease lasts longer than that, which the 2 s default does not), and the partition would get no automatic failover. Keeping every verdict without the master's
   promise could lose an `ALL`-acknowledged write.
 - **Decided (picked by Claude, 2026-12-30):** the strict rule is for taking the lease over only. While the lease is
   live, readiness and the displayed state also accept a verdict younger than `replica_lag_max`. Reason: a verdict is
@@ -1445,6 +1445,40 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
 - **Decided (picked by Claude, 2026-12-30):** a fixed master ends the resume when it starts. The library does not end
   it by itself at a write: a database that writes itself or feeds another one calls `stop_resuming` after `open`.
   Reason: it cannot tell a write of its own from one that belongs to the log it resumes, such as a removal at expiry.
+- **Decided (owner, 2027-01-01):** writes are back in under 3 s after a crash, a frozen pod or a dead node. The lock
+  lasts 2 s. The price: writes pause when the Kubernetes API is away for more than about 1.5 s.
+- **Decided (picked by Claude, 2027-01-01):** the lock is renewed every 0.5 s. Reason: 2 s for the lock plus at most 0.5 s until
+  a replica has seen the last renewal leaves about 0.5 s for the takeover. A shorter interval would load the Kubernetes
+  API more for little gain.
+- **Decided (picked by Claude, 2027-01-01):** a replica plans its next look for the moment the lease runs out for it, if that is
+  before its next regular look. The elector tells how much time is left, by the pod's own clock. Reason: two full
+  intervals on top of 2 s would use up the whole 3 s.
+- **Decided (picked by Claude, 2027-01-01):** one attempt to renew ends early enough that another one fits before the write
+  window closes, and the next one then begins at once. Reason: if one attempt may take a whole lease, one hanging call
+  stops the writes. An attempt that was given up never extends the write window, even if it is stored later. With a renew
+  interval above half of the lease two do not fit, and an attempt gets a quarter of the lease, so that a healthy API
+  still has time to answer.
+- **Decided (picked by Claude, 2027-01-01):** if a write has no answer after 0.5 s, the pod that passed it on sends a health
+  check to the target. Without a sign of life the target counts as silent: the write on its way is left alone, and later
+  writes ask the other pods of the partition first. Only the newest check of a pod counts, as for reads. Reason: pods that
+  are not the master refuse writes, so asking them is safe, and healthy writes cost nothing extra.
+- **Decided (picked by Claude, 2027-01-01):** this holds for every call that only the master takes, and the check is also sent when
+  the caller gives up before the 0.5 s. Reason: a client with a short deadline would otherwise go on sending its writes
+  to the silent pod for good.
+- **Decided (picked by Claude, 2027-01-01):** a silent pod gets a write again only after a sign of life, such as a health check or
+  any answer of its own. If another pod takes the write, that one is asked first from then on. If no pod takes it, the
+  answer is `UNAVAILABLE`, which clients may retry. Reason: otherwise each write would hang for seconds on the dead pod.
+- **Decided (picked by Claude, 2027-01-01):** clusters that set both `leaseDurationMs` and `leaseRenewMs`, or upgrade with
+  `helm --reuse-values`, keep their times. Reason: the chart must not override a user's value.
+- **Decided (picked by Claude, 2027-01-01):** other waits that are derived from the lease shrink with it: a replica cut off from a
+  living master stops answering reads after about 2 s, and an empty pod with the deprecated S3 sink may restore about 4 s
+  after the last renewal. Reason: these rules are written in lease durations. S3 users whose Kubernetes API is often slow
+  should keep a longer lease.
+- **Decided (picked by Claude, 2027-01-01):** a clean shutdown keeps its waits. If they outlast the 2 s lock, the lock runs out and a
+  replica takes over by the usual rule. Reason: this is safe, and the waits normally take milliseconds.
+- **Decided (picked by Claude, 2027-01-01):** `make failover-test` has a case `freeze`, which pauses the node of the master with
+  `docker pause`, resumes it once another pod has led for some seconds, and checks that the old master comes back as a
+  replica. Reason: the other cases cover no pod that goes silent.
 
 ## Playground and benchmarks
 
@@ -1513,9 +1547,10 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   (`make failover-test`, a `kind` cluster of its own with its own kubeconfig file), because a pod delete and a drain
   include what Kubernetes does: eviction, the grace period, taking the pod out of the Service. The chart runs with its
   defaults on three workers, one pod on each, so the times are those without tuning and a drain takes one pod.
-- **Decided (picked by Claude, 2027-01-01):** it breaks the master in three ways, which take different paths in the
-  election: SIGKILL to the process, `kubectl delete pod` with the normal grace period, and `kubectl drain`. Each is
-  measured 5 times by default, because the time depends on where in the renewal interval the failure falls.
+- **Decided (picked by Claude, 2027-01-01):** it breaks the master in four ways, which take different paths in the
+  election: SIGKILL to the process, `kubectl delete pod` with the normal grace period, `kubectl drain`, and
+  `docker pause` of its node (`freeze`). Each is measured 5 times by default, because the time depends on where in the
+  renewal interval the failure falls.
 - **Decided (picked by Claude, 2027-01-01):** the time runs from right before the command that causes the failure to the
   end of the first good call that began after the first failure, because an old master that shuts down can still
   answer for a moment. A call that got an error failed when the error came. A call that got no answer within its 2 s

@@ -461,7 +461,7 @@ function drawCluster(k) {
   fade(k(4, 1.2, 1.6) * (1 - k(4, 5.2, 5.7)), () => {
     const left = 1 - k.raw(4, 1.4, 5);
     box(COL[1] + 14, 164, 188, 12, { r: 6, fill: C.line }); box(COL[1] + 14, 164, Math.max(12, 188 * left), 12, { r: 6, fill: C.bad });
-    pill(`lease: ${Math.ceil(10 * left)} s left`, 360, 100, { fill: C.bad });
+    pill(`lease: ${Math.ceil(2 * left)} s left`, 360, 100, { fill: C.bad });
   });
   fade(pulse(k(4, 5, 6.6)), () => box(COL[1] + 8, POD_Y[1] - 6, PW - 16, 108, { line: c1, lw: 6 }));
   fade(k(4, 5.6, 6), () => pill('new master, generation + 1', 360, 100, { fill: c1 }));
@@ -1495,7 +1495,7 @@ const CHAPTERS = [
     [7.5, 'A slot decides the partition', 'A checksum of the key gives one of 5040 slots, and the slot table says which partition owns it. All pods share this table.'],
     [7, 'Writes go to the master', 'Your app can call any pod, which passes the write on to the right master. By default the master answers once it has applied the write, and its log carries it to the replicas. You can also ask to wait for every in-sync replica.'],
     [7, 'A search asks every partition', 'The pod you call sends the search to each partition, merges the parts and answers. Masters answer by default. Replicas help only if the call allows it.'],
-    [10, 'If a master dies, a replica takes over', 'Writes to this partition fail until the lease runs out, about 10 seconds. Then an in-sync replica becomes master. The generation number rises, so apps know that recent writes may be missing. The old pod comes back as a replica.'],
+    [10, 'If a master dies, a replica takes over', 'Writes to this partition fail until the lease runs out, about 2 seconds. Then an in-sync replica becomes master. The generation number rises, so apps know that recent writes may be missing. The old pod comes back as a replica.'],
   ] },
   { id: 'replication', name: 'Log and replicas', draw: drawReplication, steps: [
     [6.5, 'Every change is a log entry', 'The master numbers each change with an LSN and keeps the newest entries in a buffer. A replica applies them in that order, so it ends up with the same records and expiries.'],

@@ -207,6 +207,7 @@ mod tests {
             change_unix_ms: 0,
             change_lsn: 0,
             expired: false,
+            expires_in: Some(LEASE),
             renewal: Some(renewal.to_owned()),
         }
     }

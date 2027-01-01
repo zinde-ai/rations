@@ -624,7 +624,7 @@ remove_due(now, limit): pop the front while at &lt;= now, delete(key)  <span cla
     <div class="card small">
       <h3 style="margin-top:0">Election (<code>election.rs</code>)</h3>
       <ul>
-        <li>One Lease per partition (10 s, renewed every 2 s). A new holder starts a higher <b>term</b>; replication messages carry it and a pod refuses a stream or report of another term.</li>
+        <li>One Lease per partition (2 s, renewed every 0.5 s). A new holder starts a higher <b>term</b>; replication messages carry it and a pod refuses a stream or report of another term.</li>
         <li>A master accepts writes only until <code>lease_duration</code> after the start of its last successful renewal, never later than the expiry other pods see.</li>
         <li>Only a pod that was <b>in sync</b> at its last contact (the master's verdict rides on every progress report) may campaign, so no <code>ALL</code>-acknowledged write is lost. A replica whose data came from another term is full-synced unless its data ends at or before what the new master had applied at takeover.</li>
         <li>Every acquisition after the first raises the <b>generation</b> and records the reason (<code>failover</code>; <code>restore</code> when a pod with no data takes an expired lease after a whole lease duration and loads its local snapshot).</li>
@@ -996,7 +996,7 @@ function elect(part) {
   const was = part.master; if (part.pods[was] && part.pods[was].up) return; const cand = part.pods.filter(p => p.up && p.inSync);
   if (!cand.length) { part.master = -1; cluster.log.push(`partition ${part.i}: no in-sync pod is up → nobody may lead (an out-of-sync pod may not take the lease); writes fail UNAVAILABLE. Were every pod lost, after --orphan-restore-ms the first pod back from a local snapshot would lead and raise the generation (reason restore).`); return; }
   const next = cand[0]; part.master = next.j; part.term++; part.generation++;
-  cluster.log.push(`partition ${part.i}: pod ${was} stopped renewing; within the 10 s lease pod <b>${next.j}</b> (in sync at last contact) acquires it → <b>term ${part.term}</b>, <b>generation ${part.generation}</b> (failover). Streams and reports of term ${part.term - 1} are refused.`);
+  cluster.log.push(`partition ${part.i}: pod ${was} stopped renewing; within the 2 s lease pod <b>${next.j}</b> (in sync at last contact) acquires it → <b>term ${part.term}</b>, <b>generation ${part.generation}</b> (failover). Streams and reports of term ${part.term - 1} are refused.`);
   part.pods.forEach(p => { if (p.j !== next.j && p.up) { p.inSync = p.lsn <= next.lsn; if (!p.inSync) cluster.log.push(`partition ${part.i}: pod ${p.j} holds LSNs past the new master's → full sync, serves nothing until complete`); } });
 }
 function renderCluster() {
