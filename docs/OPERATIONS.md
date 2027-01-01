@@ -98,6 +98,9 @@ the partition keeps its data even if all its pods sit on the drained node. Note:
 
 - The drain waits for the replacements, so it takes longer with large partitions. If a replacement finds no node, the
   drain waits until it does.
+- The drain also waits while any pod of the partition stays not ready for another reason, such as a crash loop or a
+  replica that never gets in sync. A node with a healthy pod of that partition then cannot be drained until the
+  pod that is not ready is fixed.
 - **With `replicas: 1` there is no budget**, because it would block every drain. A drain then takes the partition down,
   and its data is gone too without `persistence.enabled` or the S3 sink.
 - A budget does not help when a node fails without a drain. Spread the pods over nodes for that (`affinity`,
@@ -114,8 +117,11 @@ networkPolicy:
   allowFrom:
     - podSelector: {matchLabels: {app: shop}}          # pods in the namespace of the release
     - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: jobs}}
-    - ipBlock: {cidr: 10.0.0.0/8}
+    - ipBlock: {cidr: 192.0.2.0/28}                    # addresses outside the cluster
 ```
+
+Keep the range of an `ipBlock` narrow. It must not cover the addresses of the pods, because that could let every pod
+connect.
 
 It works only with a network plugin that enforces such policies; with another one it is ignored without an error. It
 does not limit what the pods call: the Kubernetes API, DNS, S3 and the receiver of the metrics.

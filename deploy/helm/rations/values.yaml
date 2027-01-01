@@ -193,7 +193,9 @@ networkPolicy:
   # The clients: a list of Kubernetes NetworkPolicyPeer, such as
   #   - podSelector: {matchLabels: {app: shop}}
   #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: jobs}}
-  #   - ipBlock: {cidr: 10.0.0.0/8}
+  #   - ipBlock: {cidr: 192.0.2.0/28}
+  # The range of an ipBlock is for addresses outside the cluster. It must not cover those of the pods, because that
+  # could let every pod connect.
   allowFrom: []
 
 terminationGracePeriodSeconds: 30
