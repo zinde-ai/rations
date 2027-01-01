@@ -1136,8 +1136,12 @@ Kubernetes API:
     --set leaseDurationMs=10000 --set leaseRenewMs=2000
   ```
 
-- A release that sets these values itself, or is upgraded with `--reuse-values`, keeps the times it has. To get those of
-  the chart, set `leaseDurationMs=2000` and `leaseRenewMs=500` in the same way.
+- **Always set both values together.** A release that sets both itself, or is upgraded with `--reuse-values`, keeps the
+  times it has. To get those of the chart, set `leaseDurationMs=2000` and `leaseRenewMs=500` in the same way.
+- If you set only one and upgrade without `--reuse-values`, the other one comes from the chart, and the two may not fit
+  together. With only `leaseRenewMs` at 2000 or more, the lease lasts 2000 ms: the renew interval is not below it, and the
+  server refuses to start with `--lease-renew-ms (2000) must be above 0 and below --lease-duration-ms (2000)`. With only
+  `leaseDurationMs=10000` the server starts and renews every 500 ms, four times as often as with 2000.
 - Pods with different times work side by side during the upgrade: a lease lasts as long as its holder wrote into it.
 
 **The clocks of the nodes do not matter for the election:** each pod measures the time since it saw the last

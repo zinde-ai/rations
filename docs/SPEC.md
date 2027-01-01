@@ -1036,7 +1036,7 @@ themselves, and a pod that dies meanwhile loses nothing.
   that starts waits a whole lease duration. A lease that was released, or never held, is free at once. A master
   that dies is replaced at the latest one lease duration and one renew interval after its last renewal, plus the time
   of the takeover itself. For that, a replica looks at the lease when it runs out by its own clock, if that is before
-  its next regular look, and never takes it before.
+  its next regular look, or at once if that moment passed while it dealt with its last look. It never takes it before.
   - **A lease lasts as long as its holder wrote** into it, whatever the pod that looks is set to. So pods with different
     times can run side by side.
 - **Writes are back in under 3 s** after a master crashes, freezes or loses its node, with the default times and for
@@ -1109,7 +1109,7 @@ themselves, and a pod that dies meanwhile loses nothing.
     caller gives up before, the pod that passed it on sends the target a health check. Without an answer within 0.5 s
     the target is silent for it. That call is left alone. Later ones go to the other pods of the partition first, which refuse them
     unless they lead, and to the silent pod only after a sign of life, for which each of them waits at most 0.5 s per round.
-    Any answer of the pod is one. If no pod takes the call, it is `UNAVAILABLE` and may be retried.
+    Any answer of the pod is one, also if it comes while a health check is under way that then gets none. If no pod takes the call, it is `UNAVAILABLE` and may be retried.
   - A master that gives signs of life keeps a call that takes long, and later ones still go to it. Only one
     health check of a pod runs at a time for this, so the newest one counts.
 - **Clean shutdown:** within the drain time the master also waits until every replica in sync was told that the

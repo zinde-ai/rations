@@ -253,40 +253,47 @@ struct Peer {
     /// Whether the connection to it failed at the last read that [`Router::read`] sent there.
     broken: Arc<AtomicBool>,
     /// What [`Router::call`] knows of its silence.
-    silence: Arc<Silence>,
+    silence: Arc<Mutex<Silence>>,
 }
 
 /// Whether a pod is silent, for the calls that are for the master.
 #[derive(Debug, Default)]
 struct Silence {
     /// It gave no sign of life at the last check, and none since.
-    silent: AtomicBool,
+    silent: bool,
+    /// Whether it has answered a call since the last check began.
+    answered: bool,
     /// Tells the result of the check under way. There is only one at a time, so the last result is that
     /// of the newest check.
-    check: Mutex<Option<watch::Receiver<Option<bool>>>>,
+    check: Option<watch::Receiver<Option<bool>>>,
 }
 
 impl Peer {
     fn is_silent(&self) -> bool {
-        self.silence.silent.load(Ordering::Relaxed)
+        self.silence.lock().silent
     }
 
     /// Asks the pod for a sign of life, or joins the check under way, and notes the result. The check
-    /// goes on when nobody waits for it.
+    /// goes on when nobody waits for it. An answer to a call that comes meanwhile is a sign of life too.
     fn check(&self) -> impl Future<Output = bool> {
-        let start = || {
+        let mut silence = self.silence.lock();
+        let under_way = silence.check.clone();
+        let mut told = under_way.unwrap_or_else(|| {
             let (tell, told) = watch::channel(None);
+            silence.answered = false;
+            silence.check = Some(told.clone());
             let (channel, silence) = (self.channel.clone(), Arc::clone(&self.silence));
             tokio::spawn(async move {
                 let alive = is_alive(channel).await;
-                let mut check = silence.check.lock();
-                silence.silent.store(!alive, Ordering::Relaxed);
-                *check = None;
+                let mut silence = silence.lock();
+                let alive = alive || silence.answered;
+                silence.silent = !alive;
+                silence.check = None;
                 tell.send_replace(Some(alive));
             });
             told
-        };
-        let mut told = self.silence.check.lock().get_or_insert_with(start).clone();
+        });
+        drop(silence);
         async move {
             let alive = told.wait_for(Option::is_some).await;
             alive.is_ok_and(|alive| *alive == Some(true))
@@ -313,7 +320,9 @@ impl Peer {
             !is_broken(status) && crate::commands::keys::code_of(status) != Code::DeadlineExceeded
         };
         if answer.as_ref().err().is_none_or(from_the_pod) {
-            self.silence.silent.store(false, Ordering::Relaxed);
+            let mut silence = self.silence.lock();
+            silence.silent = false;
+            silence.answered = true;
         }
         answer
     }
@@ -1284,6 +1293,26 @@ mod tests {
         first.unwrap();
         later.unwrap();
         assert_eq!(Scripted::writes(&pods), [2, 0]);
+    }
+
+    /// The check begins, then the pod answers a write, and the check ends without an answer.
+    #[tokio::test]
+    async fn an_answer_during_a_health_check_is_a_sign_of_life() {
+        let pods = vec![silent_pod().await];
+        let router = Router::new(RouterConfig::new(0, vec![pods])).unwrap();
+        let pod = router.layout().peers[0][0].clone();
+        let check = pod.check();
+        router
+            .call(&router.route(), 0, Target::Master, false, |_| async {
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(check.await);
+        assert!(!pod.is_silent(), "the check won over the newer answer");
+        // That answer says nothing about the time of a later check.
+        assert!(!pod.check().await);
+        assert!(pod.is_silent());
     }
 
     #[tokio::test]

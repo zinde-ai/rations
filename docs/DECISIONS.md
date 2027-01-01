@@ -1468,7 +1468,7 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
 - **Decided (picked by Claude, 2027-01-01):** a silent pod gets a write again only after a sign of life, such as a health check or
   any answer of its own. If another pod takes the write, that one is asked first from then on. If no pod takes it, the
   answer is `UNAVAILABLE`, which clients may retry. Reason: otherwise each write would hang for seconds on the dead pod.
-- **Decided (picked by Claude, 2027-01-01):** clusters that set `leaseDurationMs` and `leaseRenewMs` themselves, or upgrade with
+- **Decided (picked by Claude, 2027-01-01):** clusters that set both `leaseDurationMs` and `leaseRenewMs`, or upgrade with
   `helm --reuse-values`, keep their times. Reason: the chart must not override a user's value.
 - **Decided (picked by Claude, 2027-01-01):** other waits that are derived from the lease shrink with it: a replica cut off from a
   living master stops answering reads after about 2 s, and an empty pod with the deprecated S3 sink may restore about 4 s

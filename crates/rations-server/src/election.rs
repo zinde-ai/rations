@@ -572,7 +572,9 @@ pub async fn run_election(
         // The time of an attempt without an answer, or of a promotion, does not come on top.
         let regular = state.answered.unwrap_or(started) + config.renew_interval;
         let next = match state.runs_out {
-            Some(at) if at > Instant::now() && !node.is_master() => at.min(regular),
+            // Also if that has passed by now: then it looks at once. A look that began after that time
+            // is not repeated early, so one that fails is not followed by another at once.
+            Some(at) if at > started && !node.is_master() => at.min(regular),
             _ => regular,
         };
         tokio::time::sleep_until(next.into()).await;
@@ -1271,6 +1273,8 @@ impl Node {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
     fn holder(name: &str) -> Holder {
@@ -1311,6 +1315,80 @@ mod tests {
         }
         // No room for two, but a healthy API still has time to answer.
         assert_eq!(time(2000, 1999), Duration::from_millis(500));
+    }
+
+    /// Another pod holds the lease, which runs out while the node still deals with its first look. Every
+    /// later look fails at once.
+    #[derive(Debug)]
+    struct RunsOutMeanwhile {
+        node: Arc<Node>,
+        looks: AtomicUsize,
+    }
+
+    #[tonic::async_trait]
+    impl LeaderElector for RunsOutMeanwhile {
+        async fn try_lead(&self, _: &Holder, _: Intent) -> Result<LeaseState, ElectionError> {
+            if self.looks.fetch_add(1, Ordering::SeqCst) > 0 {
+                return Err(ElectionError("the API is away".to_owned()));
+            }
+            let (held, is_held) = std::sync::mpsc::channel();
+            let node = Arc::clone(&self.node);
+            std::thread::spawn(move || {
+                // The node needs this to note what it saw.
+                let _cluster = node.cluster.read();
+                held.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            });
+            is_held.recv().unwrap();
+            let lease = Record {
+                holder: Some(holder("m")),
+                term: 1,
+                since_renew: Some(Duration::from_secs(10)),
+                renewal: Some("r1".to_owned()),
+                ..Record::unheld(Duration::from_secs(10))
+            };
+            Ok(lease.state())
+        }
+
+        async fn mark_restored(
+            &self,
+            _: &Holder,
+            _: u64,
+            _: u64,
+        ) -> Result<LeaseState, ElectionError> {
+            Err(ElectionError("not used".to_owned()))
+        }
+
+        async fn release(&self, _: &Holder, _: u64) -> Result<LeaseState, ElectionError> {
+            Err(ElectionError("not used".to_owned()))
+        }
+    }
+
+    /// The next regular look is an hour away.
+    #[tokio::test]
+    async fn a_replica_looks_at_once_if_the_lease_ran_out_meanwhile() {
+        use rations::db::{Config, Database};
+        let node = Arc::new(Node::elected(Database::new(Config::default()), "r"));
+        let elector = Arc::new(RunsOutMeanwhile {
+            node: Arc::clone(&node),
+            looks: AtomicUsize::default(),
+        });
+        let config = ElectionConfig {
+            lease_duration: Duration::from_secs(7200),
+            renew_interval: Duration::from_secs(3600),
+            ..ElectionConfig::default()
+        };
+        let election = run_election(node, Arc::clone(&elector) as _, holder("r"), config);
+        let election = tokio::spawn(election);
+        let start = Instant::now();
+        while elector.looks.load(Ordering::SeqCst) < 2 {
+            assert!(start.elapsed() < Duration::from_secs(20), "it waits");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // That look failed, and is not repeated before the regular time.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        election.abort();
+        assert_eq!(elector.looks.load(Ordering::SeqCst), 2, "a busy loop");
     }
 
     /// As when a promotion hangs: the stop must get to the final snapshot all the same.
