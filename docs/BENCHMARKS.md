@@ -206,13 +206,15 @@ How it measures:
 - A core is a physical core, and only one of its hardware threads is used. In the step with 16 cores on a server that has
   16, the system and the network share those cores with Rations.
 - The calls are three shapes of `make bench-grpc`, made with the Rust client without retries. The clients spread them over
-  all partitions, and a partition passes on what another one holds.
+  all partitions.
 - The calls under way at once grow with the cores, and the clients share them evenly. Each client has a connection to every
   partition for each 8 of its calls, so no call waits for a place on one.
 - A rate is the sum of the calls of all clients that ended in one window of time, divided by its length. The clients start
   together once all are connected, and the window opens 0.5 s later. They go on calling until the windows of all are
   closed. The tables show the median of the runs.
 - A call that fails, or finds another number of results than there are, ends the measurement without a table.
+- Before it starts anything, the command refuses to run if another program on the server already listens on one of
+  its ports.
 - A rate has a `*` if a client machine was above 80 % busy in one of its runs: then the client may be the limit. Add
   client machines and measure again.
 
