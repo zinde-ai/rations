@@ -1167,6 +1167,15 @@ themselves, and a pod that dies meanwhile loses nothing.
   Service over ready pods (the address clients use), RBAC for the
   Leases and the slot table, readiness and liveness probes. With `autoGrow` also the controller, with an account
   and rights of its own, and the Job of the uninstall.
+  - **A node drain takes one pod of a partition at a time.** With two or more replicas the chart makes a
+    PodDisruptionBudget per partition with `maxUnavailable: 1`, unless `podDisruptionBudget.enabled` is false. A new
+    pod is ready only once it is in sync, so the next eviction waits for it. With `autoGrow` there is a budget for
+    every partition up to `autoGrow.maxPartitions` in advance. With one replica there is none.
+  - **The NetworkPolicy is off by default.** With `networkPolicy.enabled` the data pods take connections only on the gRPC
+    port, and only from the data pods and the controller of the release and from the peers in
+    `networkPolicy.allowFrom`. An empty list admits no client, and the notes of the chart say so. Outgoing calls
+    are not limited.
+  - Turning either on or off restarts no pod.
 
 ## 9. Playground
 

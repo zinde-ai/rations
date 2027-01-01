@@ -131,6 +131,7 @@ def check_autogrow(docs, without_file):
         added
         == sorted(
             [("ConfigMap", "rel-partition-template")]
+            + [("PodDisruptionBudget", "rel-p2"), ("PodDisruptionBudget", "rel-p3")]
             + [(kind, "rel-controller") for kind in ("Deployment", "Role", "RoleBinding", "ServiceAccount")]
         ),
         "added %s" % added,
@@ -271,10 +272,61 @@ def check_number_accounts(docs):
             expect(name in accounts, "account %r" % name)
 
 
-def check_full_max(docs):
+def check_full_max(docs, partitions):
     """There is no partition left that the controller may add, and none that it added."""
+    check_disruption(docs, partitions)
     for name in ("rel-controller", "rel-remove-added"):
         check_no_rights_by_accident(by_name(docs)[("Role", name)])
+
+
+def check_disruption(docs, partitions):
+    """There are budgets of one pod for so many partitions, and each pod is matched by that of its own only."""
+    names = ["rel-p%d" % p for p in range(int(partitions))]
+    budgets = [d for d in docs if d["kind"] == "PodDisruptionBudget"]
+    expect(sorted(b["metadata"]["name"] for b in budgets) == names, "budgets, not for %s" % names)
+    for budget in budgets:
+        name = budget["metadata"]["name"]
+        expect(budget["apiVersion"] == "policy/v1", name + ": version")
+        labels = {
+            "app.kubernetes.io/name": "rations",
+            "app.kubernetes.io/instance": "rel",
+            "rations.io/partition": name[len("rel-p") :],
+        }
+        want = {"maxUnavailable": 1, "selector": {"matchLabels": labels}}
+        expect(budget["spec"] == want, "%s: %s" % (name, budget["spec"]))
+    for doc in docs:
+        if doc["kind"] in ("StatefulSet", "Deployment", "Job"):
+            pod = doc["spec"]["template"]["metadata"]["labels"].items()
+            found = [b["metadata"]["name"] for b in budgets if b["spec"]["selector"]["matchLabels"].items() <= pod]
+            own = [doc["metadata"]["name"]] if budgets and doc["kind"] == "StatefulSet" else []
+            expect(found == own, "%s is matched by the budgets %s" % (doc["metadata"]["name"], found))
+
+
+def check_network_policy(docs, port="", controller="", clients="[]"):
+    """There is no NetworkPolicy without a port. With one the policy opens only that port of the data pods, to
+    themselves, to the controller if it is named, and to the clients."""
+    policies = [d for d in docs if d["kind"] == "NetworkPolicy"]
+    expect(len(policies) == (1 if port else 0), "%d NetworkPolicies" % len(policies))
+    if not port:
+        return
+    data = {"app.kubernetes.io/name": "rations", "app.kubernetes.io/instance": "rel"}
+    peers = [{"podSelector": {"matchLabels": data}}]
+    if controller:
+        pod = by_name(docs)[("Deployment", controller)]["spec"]["selector"]
+        peers.append({"podSelector": pod})
+    want = {
+        "podSelector": {"matchLabels": data},
+        "policyTypes": ["Ingress"],
+        "ingress": [{"ports": [{"protocol": "TCP", "port": int(port)}], "from": peers + json.loads(clients)}],
+    }
+    expect(policies[0]["spec"] == want, "NetworkPolicy %s" % policies[0]["spec"])
+
+
+def check_same_sets(docs, before_file):
+    """The StatefulSets are those of the render in `before_file`, so no pod restarts."""
+    with open(before_file) as f:
+        before = statefulsets(d for d in yaml.safe_load_all(f) if d)
+    expect(before and statefulsets(docs) == before, "a StatefulSet changes")
 
 
 def check_own_account(docs):
@@ -300,6 +352,9 @@ def main():
         "number_accounts": check_number_accounts,
         "full_max": check_full_max,
         "own_account": check_own_account,
+        "disruption": check_disruption,
+        "network_policy": check_network_policy,
+        "same_sets": check_same_sets,
     }
     if scenario in checks:
         checks[scenario](docs, *sys.argv[2:])

@@ -1,0 +1,26 @@
+{{- /* One budget per partition, so that Kubernetes evicts one pod of it at a time: a new pod is ready only once
+       it is in sync. With one replica there is none, because it would block every drain. Those of the partitions
+       that autoGrow may add are there in advance. On also when the value is missing, as after
+       `--reuse-values` on a release of an older chart. */}}
+{{- if and (ne (toString (default dict .Values.podDisruptionBudget).enabled) "false") (gt (int .Values.replicas) 1) }}
+{{- $count := int .Values.partitions }}
+{{- if (default dict .Values.autoGrow).enabled }}
+{{- $count = int (max $count (include "rations.maxPartitions" .)) }}
+{{- end }}
+{{- range $p := until $count }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "rations.partitionName" (list $ $p) }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "rations.labels" $ | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "rations.selectorLabels" $ | nindent 6 }}
+      rations.io/partition: {{ $p | quote }}
+{{- end }}
+{{- end }}
