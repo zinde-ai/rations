@@ -1054,8 +1054,8 @@ What happens when a master pod dies (chart defaults: lease 10 s, renewed every 2
    - A replica that follows a master of an **older version**, which names no renewal, never takes over
      automatically.
 3. The generation rises with reason `failover`. The other pods follow the new master, and reads go to it as
-   soon as it leads. A replica whose
-   data ends at or before the new master's applied point **resumes from its log without a full sync**.
+   soon as it leads. A replica whose data ends at or before the new master's applied point **resumes from its
+   log without a full sync**.
    A replica **ahead** of it (entries the new master never got, which were not `ALL`-acknowledged) or
    one from an older history does a **full sync** and is not ready until it ends; `REPLICA_OK` reads on
    it get `UNAVAILABLE` and `ALL` writes fail with `NOT_ENOUGH_REPLICAS` until `minInsyncReplicas`

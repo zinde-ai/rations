@@ -1060,9 +1060,9 @@ themselves, and a pod that dies meanwhile loses nothing.
     nor for who may take over.
   - The slots are checked as for every read. If it is in doubt who has a slot, the read is `UNAVAILABLE`.
 - **Pods notice a silent pod within about 5 s.** While a call is under way on a connection to another pod, they ping it after
-  2 s without a message, and close one whose ping has no answer within 3 s. A read then goes to another pod, and for a while a
-  pod that was lost so holds up a read by at most 0.5 s before others are asked too. A write or another
-  call that must not run twice is not sent again: it fails, and may have been applied.
+  2 s without a message, and close one whose ping has no answer within 3 s. A read then goes to another pod. For
+  a while after that, a read first waits at most 0.5 s for the lost pod before the other pods are asked too. A write
+  or another call that must not run twice is not sent again: it fails, and may have been applied.
 - **Clean shutdown:** within the drain time the master also waits until every replica in sync was told that the
   master waits for it until the end of the window of its last renewal. If the time ends first, it releases the
   lease all the same.
