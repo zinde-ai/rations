@@ -1026,7 +1026,10 @@ async function labAggRun() {
     if (found.general !== undefined) {
       labAggClearResults();
       labShowError("aggregate", found.general.message);
-      labAggSay(`The pipeline did not run. ${labCurBox(found.general, "the red box above")}; your steps are kept.`);
+      const box = labCurBox(found.general, "the red box above");
+      labAggSay(labPastLimit(found.general)
+        ? `The pipeline was stopped at its time limit. ${box}; raise or clear the time limit and run it again. Your steps are kept.`
+        : `The pipeline did not run. ${box}; your steps are kept.`);
       return;
     }
     labClearError("aggregate");

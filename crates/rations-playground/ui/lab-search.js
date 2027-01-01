@@ -479,8 +479,9 @@ async function labSearchSend(built) {
     if (mine !== labSearch.seq) return;
     labShowError("search", error.message);
     labSearch.last = null;
-    labSearchShowState(labSearchState("failed", "The search did not run",
-      `${labCurBox(error, "the red box above")}. Your options are kept: fix the query and search again.`,
+    const late = labPastLimit(error);
+    labSearchShowState(labSearchState("failed", late ? "The search was stopped at its time limit" : "The search did not run",
+      `${labCurBox(error, "the red box above")}. Your options are kept: ${late ? "raise or clear the time limit" : "fix the query"} and search again.`,
       // The place is kept too: a server that was away for a moment answers the same page later.
       after ? el("div", { class: "pager" }, labSearchRestart(),
         el("button", { type: "button", class: "btn small", id: "lab-search-token-next", onclick: labSearchNextPage }, "Try this page again")) : null));

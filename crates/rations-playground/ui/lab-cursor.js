@@ -58,6 +58,14 @@ function labCurBox(error, place) {
   return `The ${error.status === undefined ? "browser" : "server"}'s message is in ${place}`;
 }
 
+/**
+ * Whether a query was stopped at the time limit typed on the page. A 504 alone does not say so: a call between
+ * pods that runs out of time gives one too, and another limit does not help then.
+ */
+function labPastLimit(error) {
+  return error.status === 504 && error.message.includes("timeout_ms");
+}
+
 /** Reads a whole number from 1 to `most`: `{ value }` or `{ problem, focus }`. */
 function labCurWhole(input, label, most) {
   const { value } = labAggWhole(input, label);

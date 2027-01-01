@@ -680,10 +680,11 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   real Go client showed (below the first table).
   - **Queries without any limit** stay within the 3% target: no `timeout_ms` and no deadline of the call.
   - **Queries with the 10 s deadline that both clients send by default**, and no `timeout_ms`, are the normal case. They have a
-    limit, so they take the task of their own described above, and the calling thread reads the shards. With 8 clients
-    at once the server answers 6% to 35% more of them. Some cost more than 3% all the same: on one partition the sorted range
-    search and the aggregations take 4% to 5% longer for a single client (12 to 16 µs). The aggregations
-    use 3% to 7% more processor time, and so does the sorted range search on three partitions, with 3%.
+    limit, so they take the task of their own described above, and the calling thread reads the shards, helped by free
+    threads of the pool. With 8 clients at once the server answers 6% to 35% more of them. Some cost more than 3% all
+    the same: on one partition the sorted range search and the aggregations take 4% to 5% longer for a single client
+    (12 to 16 µs). The aggregations use 3% to 7% more processor time, and so does the sorted range
+    search on three partitions, with 3%.
   - Measured with the queries of `make bench-grpc` in a release build, on a quiet machine with 16 CPUs: 10,000 hashes, all
     pods in one process, and nothing that reaches its limit. "Before" is commit `1af11aa`, which only validates
     `timeout_ms`. "After" is the server with the limit on every partition, the merging in a task of its own, and the state of a
@@ -1546,6 +1547,14 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
 - **Decided (picked by Claude, 2027-01-01):** the drain test starts all pods on one worker, because only then would a drain
   without a budget take a whole partition at once. It looks at ready pods all the time, and at the records and the
   replicas in sync after the drains, because `ClusterStatus` may name no master for some seconds during a failover.
+- **Decided (picked by Claude, 2027-01-01):** the Search and the Aggregate page say that a query was stopped at its time
+  limit only if the status is 504 and the error names `timeout_ms`. The server also answers 504 when a call between pods
+  runs out of time, and changing the limit does not help then.
+- **Decided (picked by Claude, 2027-01-01):** the text then says to raise or clear the time limit, and that the options or
+  the steps are kept, like the texts for other failures. "Try this page again" on the Search page stays.
+- **Decided (picked by Claude, 2027-01-01):** a browser test checks these texts and that an empty time limit sends none,
+  because only a real page shows what an empty input sends. It fakes the failing answers: whether a real query passes a
+  tiny limit depends on the speed of the machine.
 
 ## Open questions
 The owner answers each, or an agent chooses (see the top of this file). Delete the line
