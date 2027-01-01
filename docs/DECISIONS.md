@@ -680,14 +680,16 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   real Go client showed (below the first table).
   - **Queries without any limit** stay within the 3% target: no `timeout_ms` and no deadline of the call.
   - **Queries with the 10 s deadline that both clients send by default**, and no `timeout_ms`, are the normal case. They have a
-    limit, so they take the task of their own described above, and the calling thread reads the shards. With 8 clients
+    limit, so the change applies to them. With 8 clients
     at once the server answers 6% to 35% more of them. Some cost more than 3% all the same: on one partition the sorted range
     search and the aggregations take 4% to 5% longer for a single client (12 to 16 µs). The aggregations
     use 3% to 7% more processor time, and so does the sorted range search on three partitions, with 3%.
   - Measured with the queries of `make bench-grpc` in a release build, on a quiet machine with 16 CPUs: 10,000 hashes, all
     pods in one process, and nothing that reaches its limit. "Before" is commit `1af11aa`, which only validates
-    `timeout_ms`. "After" is the server with all that is described above: the limit on every partition, the task of its own and
-    the state of a call in one box. Without that box the state was copied several times, which cost time also without a limit.
+    `timeout_ms`. "After" is the server with the limit on every partition and the state of a call in one box. Without that box
+    the state was copied several times, which cost time also without a limit. The table was measured before the fix that moved
+    the merging of queries with a deadline to a task of its own. The 10 s rows therefore show the code without that task. The
+    cost of the current code for them is not measured here.
   - The time of a call is the median for one client. Calls per second and processor time per call are with 8 clients.
     Each value is the median of 8 rounds that alternate before and after, and each change the median of the changes
     within a round.
