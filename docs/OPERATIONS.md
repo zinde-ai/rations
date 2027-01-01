@@ -140,7 +140,7 @@ Every partition should show a `master`, `replicas` with `inSync: true`, and `gen
 on that cluster, by hand and by itself. `make grow-test`, with the same two, lets a cluster grow from 2 to 5 partitions
 while it is written to and pods die, and prints the times. `make e2e` runs the whole story (load, kill a master, kill every pod, check the data) on
 a local `kind` cluster. `make failover-test` measures, on a `kind` cluster of its own, how long writes and reads fail
-when the master is killed, deleted or its node drained. `make drain-test` drains the nodes of another one in turn and
+when the master is killed, deleted, its node drained or its node frozen. `make drain-test` drains the nodes of another one in turn and
 checks that no partition loses its data, and that the NetworkPolicy lets only the named clients in.
 
 ### Rights of the pods

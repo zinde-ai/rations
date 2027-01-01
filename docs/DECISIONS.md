@@ -1040,7 +1040,7 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   write window of that renewal ends; a verdict that names the last renewal of the lease counts however old it is. After
   its window a master acknowledges no `ALL` write by dropping a silent replica. Reason: a pod counts the lease from when
   it first saw the renewal, so by the end of it the last verdict of a dead master can be older than `replica_lag_max`
-  (if the lease lasts as long), and the partition would get no automatic failover. Keeping every verdict without the master's
+  (only if the lease lasts longer than that, which the 2 s default does not), and the partition would get no automatic failover. Keeping every verdict without the master's
   promise could lose an `ALL`-acknowledged write.
 - **Decided (picked by Claude, 2026-12-30):** the strict rule is for taking the lease over only. While the lease is
   live, readiness and the displayed state also accept a verdict younger than `replica_lag_max`. Reason: a verdict is
@@ -1547,9 +1547,10 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   (`make failover-test`, a `kind` cluster of its own with its own kubeconfig file), because a pod delete and a drain
   include what Kubernetes does: eviction, the grace period, taking the pod out of the Service. The chart runs with its
   defaults on three workers, one pod on each, so the times are those without tuning and a drain takes one pod.
-- **Decided (picked by Claude, 2027-01-01):** it breaks the master in three ways, which take different paths in the
-  election: SIGKILL to the process, `kubectl delete pod` with the normal grace period, and `kubectl drain`. Each is
-  measured 5 times by default, because the time depends on where in the renewal interval the failure falls.
+- **Decided (picked by Claude, 2027-01-01):** it breaks the master in four ways, which take different paths in the
+  election: SIGKILL to the process, `kubectl delete pod` with the normal grace period, `kubectl drain`, and
+  `docker pause` of its node (`freeze`). Each is measured 5 times by default, because the time depends on where in the
+  renewal interval the failure falls.
 - **Decided (picked by Claude, 2027-01-01):** the time runs from right before the command that causes the failure to the
   end of the first good call that began after the first failure, because an old master that shuts down can still
   answer for a moment. A call that got an error failed when the error came. A call that got no answer within its 2 s
