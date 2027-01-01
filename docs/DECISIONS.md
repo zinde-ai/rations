@@ -1387,9 +1387,9 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   measured 5 times by default, because the time depends on where in the renewal interval the failure falls.
 - **Decided (picked by Claude, 2027-01-01):** the time runs from right before the command that causes the failure to the
   end of the first good call that began after the first failure, because an old master that shuts down can still
-  answer for a moment. A call that got an error failed when the error came; one that got no answer within its 2 s
-  failed from its start, or calls that hang would hide for 2 s that others are good again. The time of the last failed
-  call is printed too, because some calls still fail after the first good one.
+  answer for a moment. A call that got an error failed when the error came. A call that got no answer within its 2 s
+  failed at its start, so that a call that hangs cannot hide 2 s of outage. The time of the last failed call is
+  printed too, because some calls still fail after the first good one.
 - **Decided (picked by Claude, 2027-01-01):** a write and a read start every 50 ms, each on a new connection and without
   a retry, so that a call that hangs hides nothing. They go to one address in front of all ready pods. The read is good
   only with the value that was written: an empty answer of a new master is no recovery.
