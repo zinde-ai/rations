@@ -14,7 +14,7 @@
   "memory": true,
   "docs": true,
   "testFirst": true,
-  "backlog": "local",
+  "backlog": "repository",
   "tokenMargin": 50,
   "sandbox": {
     "enabled": false,
