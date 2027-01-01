@@ -8,8 +8,8 @@
 //! It is an orphan no more, and not ready, once it
 //!
 //! * has to replace its data, or cannot follow its master ([`Node::unfit`]);
-//! * sees that the master goes on renewing its lease ([`Node::watch_orphan`]): it is cut off from a
-//!   master that lives.
+//! * sees that the master goes on renewing its lease while none feeds it ([`Node::watch_orphan`]): it
+//!   is cut off from a master that lives.
 //!
 //! An orphan is not in sync ([`Node::is_synced`]), and nothing here counts for who may take the lease
 //! over. Without elections there are no orphans.
@@ -37,7 +37,7 @@ pub(crate) fn no_master(metadata: &MetadataMap) -> bool {
 pub(crate) struct Orphan {
     /// Names the data: another time after entries of a master may have changed it.
     as_of: Instant,
-    /// When it lost the master of `term`, or learned of that term if that was later.
+    /// When it last lost a master, that of `term`, or learned of that term if that was later.
     since: Instant,
     term: u64,
     /// The first renewal that it saw in the lease later than a lease duration after `since`.
@@ -51,7 +51,8 @@ pub(crate) struct Orphan {
 pub(crate) struct StandIn(Instant);
 
 impl Node {
-    /// The stream from the master has ended: a replica that was in sync is an orphan from now on.
+    /// The stream from the master has ended: a replica that was in sync is an orphan from now on. One
+    /// that was an orphan and fed by that master is one anew.
     pub(crate) fn lose_master(&self) {
         // Before the lock, which is also taken with that of the cluster held.
         let (master, term) = {
@@ -64,7 +65,7 @@ impl Node {
             return;
         }
         let now = Instant::now();
-        if synced {
+        if synced || orphan.as_ref().is_some_and(|orphan| orphan.fed) {
             *orphan = Some(Orphan {
                 as_of: now,
                 since: now,
@@ -72,9 +73,6 @@ impl Node {
                 late_renewal: None,
                 fed: false,
             });
-        } else if let Some(orphan) = orphan.as_mut().filter(|orphan| orphan.fed) {
-            orphan.fed = false;
-            orphan.as_of = now;
         }
     }
 
@@ -102,11 +100,12 @@ impl Node {
 
     /// Looks whether the master that an orphan lost lives: `lease`, asked for at `asked`, shows a
     /// renewal that was made more than a lease duration after the loss. For a master of another term
-    /// the time starts anew, so that the replica can come to follow it.
+    /// the time starts anew, so that the replica can come to follow it. While a master feeds the
+    /// replica, it is not cut off, however long it takes to catch up.
     pub(crate) fn watch_orphan(&self, lease: &LeaseState, asked: Instant) {
         let limit = Duration::from_nanos(self.lease_nanos.load(Ordering::Relaxed));
         let mut slot = self.orphan.lock();
-        let Some(orphan) = slot.as_mut() else {
+        let Some(orphan) = slot.as_mut().filter(|orphan| !orphan.fed) else {
             return;
         };
         if lease.term > orphan.term {
@@ -267,6 +266,37 @@ mod tests {
         assert!(node.is_current());
         node.watch_orphan(&lease(1, "f"), Instant::now());
         assert!(!node.is_current());
+    }
+
+    #[test]
+    fn a_replica_that_a_master_feeds_is_not_cut_off() {
+        let node = replica();
+        let metadata = asked_without_master();
+        node.join_master();
+        node.lose_master();
+        node.find_master();
+        // It catches up for long, and the master goes on renewing.
+        let found = Instant::now();
+        for n in 1..10 {
+            node.watch_orphan(&lease(0, &format!("fed {n}")), found + LEASE * n);
+            assert!(node.is_current(), "not ready after {n} lease durations");
+            assert!(!node.is_synced() && node.stand_in(&metadata).is_err());
+        }
+
+        // It loses that master too, which renews all the same: the time runs from this loss.
+        std::thread::sleep(LEASE * 2);
+        let lost = Instant::now();
+        node.lose_master();
+        for n in 0..5 {
+            node.watch_orphan(&lease(0, &format!("early {n}")), lost + LEASE);
+            assert!(node.is_current() && !node.is_synced());
+        }
+        let late = Instant::now() + LEASE * 2;
+        // Maybe made in the first lease duration.
+        node.watch_orphan(&lease(0, "late 1"), late);
+        assert!(node.is_current());
+        node.watch_orphan(&lease(0, "late 2"), late);
+        assert!(!node.is_current() && node.stand_in(&metadata).is_err());
     }
 
     /// The master may have handed slots over just before it was lost.

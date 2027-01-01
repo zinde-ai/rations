@@ -1053,12 +1053,17 @@ themselves, and a pod that dies meanwhile loses nothing.
     the last time, or its connection broke during the read, the pod that asks first sends it a health check. With an
     answer within 0.5 s, whatever it says, that pod's answer to the read is waited for (after a broken connection
     the read is sent to it once more), and no replica is asked in its place. Only without one it counts as not found.
+    Only the newest health check of a pod counts. One whose connection breaks is sent again within the same 0.5 s. A
+    pod that refuses connections counts as not found at once. A check that was sent is not cancelled when
+    the read has its answer before.
   - **As soon as a master feeds it again it refuses them.** It takes `REPLICA_OK` reads all the while, also while it
     catches up.
   - **It stays ready**, because clients find only ready pods. It is ready until it must replace its data by a full sync
     or a restore, cannot follow the master or its slot table, or is cut off from a master that lives.
   - **Cut off from a master that lives**, it stops to answer after one lease duration: then it still sees new renewals
     in the lease. A new term gives it another lease duration to find the new master. It compares no clocks.
+    While a master feeds it, from the first message until that stream ends, it is not cut off, however long it takes to
+    catch up. If it loses that master too, the lease duration counts anew from that loss.
   - **If no replica may take over**, the replicas go on answering until a pod leads or they must replace their data.
   - **It is not in sync.** The state counts neither for write acks, nor for what `ClusterStatus` shows as in sync,
     nor for who may take over.

@@ -4,21 +4,27 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rations::db::{Config, Database};
 use rations_server::partition_of;
 use rations_server::pb::admin_client::AdminClient;
+use rations_server::pb::data_server::{Data, DataServer};
 use rations_server::pb::{
     self, aggregate_step::Kind as Step, IndexFieldType as Type, ReadPreference as Preference,
 };
+use rations_server::router::FORWARDED;
+use rations_server::{serve, Node, Router, RouterConfig};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tonic::transport::Channel;
-use tonic::{Code, Status};
+use tonic::{Code, Request, Response, Status};
 use tonic_health::pb::health_check_response::ServingStatus;
 use tonic_health::pb::health_client::HealthClient;
-use tonic_health::pb::HealthCheckRequest;
+use tonic_health::pb::health_server::{Health, HealthServer};
+use tonic_health::pb::{HealthCheckRequest, HealthCheckResponse};
 
 #[path = "support/cut_pods.rs"]
 mod cut_pods;
@@ -736,6 +742,117 @@ async fn a_replica_that_lost_its_master_stays_ready() {
     assert_eq!(cluster.successor(), None);
 }
 
+/// Reads the record `r:3` of `pod` itself, which sends the read to no other. With `no_master` as if a
+/// pod had found no master for it.
+async fn own_record(pod: &Pod, no_master: bool) -> Result<pb::GetResponse, Status> {
+    let preference = if no_master {
+        Preference::Master
+    } else {
+        Preference::ReplicaOk
+    };
+    let mut request = tonic::Request::new(pb::GetRequest {
+        collection: "c".to_owned(),
+        key: "r:3".to_owned(),
+        read_preference: preference as i32,
+    });
+    let metadata = request.metadata_mut();
+    metadata.insert(FORWARDED, "1".parse().unwrap());
+    if no_master {
+        metadata.insert("x-rations-no-master", "1".parse().unwrap());
+    }
+    let reply = data(pod.direct).await.get(request).await?;
+    Ok(reply.into_inner())
+}
+
+/// The replica `b` loses its master `a`, and is then fed by it again, but only with a part of what it
+/// lacks.
+async fn feeds_slowly(a: &Pod, b: &Pod) {
+    // About 4 MB, of which the new stream lets only the first part through.
+    let values: Vec<String> = (0..500)
+        .map(|i| (0..8000).map(|at| noise(i * 8000 + at)).collect())
+        .collect();
+    a.stream.close();
+    wait_until("the replica to lose its master", || !b.node.is_synced()).await;
+    assert!(own_record(b, true).await.unwrap().found);
+
+    let records = a.node.database().collection("c").unwrap();
+    for (i, value) in values.iter().enumerate() {
+        let fields = [("v", value.as_bytes())];
+        records.insert(&format!("big:{i}"), &fields).unwrap();
+    }
+    let before = b.node.applied_lsn();
+    a.stream.stall_new_ones_after(2_000_000);
+    a.stream.open();
+    wait_until("the master to feed the replica", || {
+        b.node.applied_lsn() > before
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_catches_up_slowly_stays_ready() {
+    let cluster = Cluster::start(&Setup::new(2, false, LEASE)).await;
+    let [a, b] = &cluster.pods[..] else {
+        unreachable!()
+    };
+    seed(a.addr()).await;
+    cluster.replicated().await;
+    let watched = Watched::start(b);
+    feeds_slowly(a, b).await;
+    let (fed, all) = (Instant::now(), a.node.database().latest_lsn());
+    while fed.elapsed() < LEASE * 2 + LEASE / 2 {
+        assert!(own_record(b, false).await.unwrap().found);
+        let refused = own_record(b, true).await.unwrap_err();
+        assert_eq!(refused.code(), Code::Unavailable, "{refused}");
+        assert!(!b.node.is_synced() && b.node.applied_lsn() < all);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(a.node.is_master() && !b.node.is_master());
+
+    // Nothing holds it up any more.
+    a.stream.close();
+    a.stream.stall_new_ones_after(u64::MAX);
+    a.stream.open();
+    b.in_sync_with(a).await;
+    watched
+        .never_lapsed("a replica that catches up slowly")
+        .await;
+}
+
+/// The time in which it may answer runs from the last loss, not from the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_loses_its_master_while_it_catches_up_has_a_lease_duration_again() {
+    let cluster = Cluster::start(&Setup::new(2, false, LEASE)).await;
+    let [a, b] = &cluster.pods[..] else {
+        unreachable!()
+    };
+    seed(a.addr()).await;
+    cluster.replicated().await;
+    feeds_slowly(a, b).await;
+    tokio::time::sleep(LEASE * 3 / 2).await;
+
+    // The master lives and renews its lease.
+    let connection = channel(b.direct).await;
+    let cut = Instant::now();
+    a.stream.close();
+    while health(&connection, "").await == ServingStatus::Serving {
+        let after = cut.elapsed();
+        assert!(
+            after < LEASE * 2 + Duration::from_secs(1),
+            "ready after {after:?}"
+        );
+        let answer = own_record(b, false).await;
+        if cut.elapsed() < LEASE {
+            assert!(answer.unwrap().found);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let after = cut.elapsed();
+    assert!(after >= LEASE, "not ready after {after:?}, before a lease");
+    assert!(own_record(b, false).await.is_err());
+    assert!(a.node.is_master() && !b.node.is_synced());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_without_complete_data_answers_no_read() {
     never_caught_up().await;
@@ -920,4 +1037,267 @@ async fn a_silent_master_does_not_hold_up_a_read() {
     // And the reads after those.
     all_answer(&at, &expected, limit).await;
     assert_eq!(cluster.successor(), None);
+}
+
+// ------------------------------------------------------------------ a connection that breaks
+
+/// How long a [`Scripted`] master takes for a health check that it answers.
+const CHECK_TAKES: Duration = Duration::from_millis(100);
+
+/// A pod that does what the test says, in place of one whose connection breaks at a given moment. A call
+/// fails with `UNKNOWN` then, as with a connection that broke.
+#[derive(Default)]
+struct Script {
+    leads: bool,
+    /// Every call fails.
+    out_of_reach: AtomicBool,
+    /// The first health check fails this long after a read has come too. The later ones are answered.
+    first_check_fails: Duration,
+    checks: AtomicUsize,
+    /// The reads for the master: the first one fails once a health check has come too.
+    reads: AtomicUsize,
+    /// The reads of a pod that found no master.
+    stand_ins: AtomicUsize,
+}
+
+#[derive(Clone)]
+struct Scripted(Arc<Script>);
+
+impl Scripted {
+    /// Serves it at the address that it returns.
+    async fn start(script: Script) -> (Arc<Script>, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let script = Arc::new(script);
+        let pod = Self(Arc::clone(&script));
+        let server = tonic::transport::Server::builder()
+            .add_service(HealthServer::new(pod.clone()))
+            .add_service(DataServer::new(pod));
+        let incoming =
+            tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
+        tokio::spawn(server.serve_with_incoming(incoming));
+        (script, addr)
+    }
+}
+
+/// Waits for the first of the calls that `count` counts.
+async fn has_come(count: &AtomicUsize) {
+    while count.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+fn broken() -> Status {
+    Status::unknown("transport error")
+}
+
+fn answer(from: &str) -> Response<pb::GetResponse> {
+    Response::new(pb::GetResponse {
+        found: true,
+        fields: fields(&[("from", from)]),
+        ..Default::default()
+    })
+}
+
+#[tonic::async_trait]
+impl Health for Scripted {
+    type WatchStream = tonic::codegen::BoxStream<HealthCheckResponse>;
+
+    async fn check(
+        &self,
+        _: Request<HealthCheckRequest>,
+    ) -> Result<Response<HealthCheckResponse>, Status> {
+        if self.0.out_of_reach.load(Ordering::SeqCst) {
+            return Err(broken());
+        }
+        if self.0.checks.fetch_add(1, Ordering::SeqCst) == 0 {
+            has_come(&self.0.reads).await;
+            tokio::time::sleep(self.0.first_check_fails).await;
+            return Err(broken());
+        }
+        tokio::time::sleep(CHECK_TAKES).await;
+        Ok(Response::new(HealthCheckResponse::default()))
+    }
+
+    async fn watch(
+        &self,
+        _: Request<HealthCheckRequest>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+}
+
+/// The calls of `Data` that a [`Scripted`] pod never gets.
+macro_rules! not_used {
+    ($($call:ident($request:ty) -> $reply:ty;)*) => {
+        #[tonic::async_trait]
+        impl Data for Scripted {
+            async fn get(
+                &self,
+                request: Request<pb::GetRequest>,
+            ) -> Result<Response<pb::GetResponse>, Status> {
+                self.0.get(request).await
+            }
+
+            $(async fn $call(&self, _: Request<$request>) -> Result<Response<$reply>, Status> {
+                Err(Status::unimplemented("not used"))
+            })*
+        }
+    };
+}
+
+not_used! {
+    insert(pb::InsertRequest) -> pb::WriteResponse;
+    replace(pb::InsertRequest) -> pb::WriteResponse;
+    set_fields(pb::SetFieldsRequest) -> pb::WriteResponse;
+    remove_fields(pb::RemoveFieldsRequest) -> pb::RemoveFieldsResponse;
+    delete(pb::KeyRequest) -> pb::DeleteResponse;
+    exists(pb::ExistsRequest) -> pb::ExistsResponse;
+    expire(pb::ExpireRequest) -> pb::ExpireResponse;
+    persist(pb::KeyRequest) -> pb::PersistResponse;
+    ttl(pb::TtlRequest) -> pb::TtlResponse;
+    write_batch(tonic::Streaming<pb::WriteBatchRequest>) -> pb::WriteBatchResponse;
+    query(pb::QueryRequest) -> pb::QueryResponse;
+    count(pb::CountRequest) -> pb::CountResponse;
+}
+
+impl Script {
+    async fn get(
+        &self,
+        request: Request<pb::GetRequest>,
+    ) -> Result<Response<pb::GetResponse>, Status> {
+        if self.out_of_reach.load(Ordering::SeqCst) {
+            return Err(broken());
+        }
+        if request.metadata().contains_key("x-rations-no-master") {
+            self.stand_ins.fetch_add(1, Ordering::SeqCst);
+            return Ok(answer("a replica"));
+        }
+        if !self.leads {
+            // What broke at the master is known first.
+            tokio::time::sleep(CHECK_TAKES / 2).await;
+            return Err(Status::failed_precondition("a replica"));
+        }
+        if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+            has_come(&self.checks).await;
+            return Err(broken());
+        }
+        tokio::time::sleep(CHECK_TAKES * 3).await;
+        Ok(answer("the master"))
+    }
+}
+
+/// The master could not be reached the last time, so a health check goes to it along with the read, and
+/// the connection breaks with both on it. That the check failed may be known at once, during the second
+/// check, or when the master has the read again. The replica would stand in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_master_whose_connection_breaks_under_a_read_and_a_health_check_is_asked_again() {
+    for first_check_fails in [Duration::ZERO, CHECK_TAKES / 2, CHECK_TAKES * 2] {
+        let (master, at_master) = Scripted::start(Script {
+            leads: true,
+            out_of_reach: AtomicBool::new(true),
+            first_check_fails,
+            ..Default::default()
+        })
+        .await;
+        let (replica, at_replica) = Scripted::start(Script::default()).await;
+        // The pod that is asked has partition 1, and sends reads of partition 0 on.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let asked = listener.local_addr().unwrap();
+        let pods = vec![vec![at_master, at_replica], vec![asked.to_string()]];
+        let router = Router::new(RouterConfig::new(1, pods)).unwrap();
+        let node = Node::new(Database::new(Config::default()), "asked");
+        let node = Arc::new(node.with_router(Arc::new(router)));
+        tokio::spawn(serve(node, listener, std::future::pending()));
+
+        let mut client = data(asked).await;
+        let mut from = async || {
+            let request = pb::GetRequest {
+                collection: "c".to_owned(),
+                key: key_of("r:", 0, 0),
+                ..Default::default()
+            };
+            let reply = client.get(request).await.unwrap().into_inner();
+            String::from_utf8(reply.fields[0].value.clone()).unwrap()
+        };
+        assert_eq!(from().await, "a replica");
+        assert_eq!(replica.stand_ins.swap(0, Ordering::SeqCst), 1);
+        master.out_of_reach.store(false, Ordering::SeqCst);
+
+        assert_eq!(from().await, "the master", "{first_check_fails:?}");
+        assert_eq!(master.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(replica.stand_ins.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// Has many reads and a health check under way on a connection to a living master, and breaks it
+/// `breaks` times in a row, over and over again. The replica has lost the master as well and would stand
+/// in, with an old value.
+async fn only_the_master_answers(rounds: usize, breaks: usize) {
+    // The replica does not stop before the test ends.
+    let cluster = Cluster::start(&Setup::new(2, true, LEASE * 40)).await;
+    let [a, b] = &cluster.pods[..] else {
+        unreachable!()
+    };
+    let asked = cluster.other.as_ref().unwrap().addr();
+    let key = key_of("d:", 0, 0);
+    set(a.direct, &key, &[("n", "old")]).await.unwrap();
+    cluster.replicated().await;
+    a.stream.close();
+    wait_until("the replica to lose its master", || !b.node.is_synced()).await;
+    let client = typed(asked).await;
+    let value = async || {
+        let request = pb::HashGetRequest {
+            key: key.clone(),
+            field: "n".to_owned(),
+        };
+        let reply = client.clone().hash_get(request).await.unwrap();
+        String::from_utf8(reply.into_inner().value).unwrap()
+    };
+
+    for round in 0..rounds {
+        let new = format!("new {round}");
+        set(a.direct, &key, &[("n", &new)]).await.unwrap();
+        // Out of reach, once its connections are closed: the replica stands in.
+        a.calls.close();
+        let closed = Instant::now();
+        while value().await != "old" {
+            assert!(closed.elapsed() < LEASE, "round {round}: not out of reach");
+        }
+
+        // The master gets what is sent to it, and its answers do not arrive.
+        a.calls.stall_new_ones_after(0);
+        a.calls.open();
+        while TcpStream::connect(a.addr()).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let cut = async {
+            for left in (0..breaks).rev() {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                if left == 0 {
+                    a.calls.stall_new_ones_after(u64::MAX);
+                }
+                // The connections there are break, and new ones are taken all the time.
+                a.calls.open();
+            }
+        };
+        let reads = futures::future::join_all((0..100).map(|_| value()));
+        let ((), answers) = tokio::join!(cut, reads);
+        let old = answers.iter().filter(|&answer| *answer != new).count();
+        assert_eq!(old, 0, "round {round}: a replica stood in");
+    }
+    assert!(!b.node.is_synced() && !b.node.is_master());
+}
+
+/// Now and then a health check that follows the break goes out on the same connection while that ends,
+/// and fails too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_replica_stands_in_while_the_connection_to_a_living_master_ends() {
+    only_the_master_answers(150, 1).await;
+}
+
+/// The health check that follows the break is always lost, with the next connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_replica_stands_in_while_connections_to_a_living_master_break_again() {
+    only_the_master_answers(5, 2).await;
 }
