@@ -23,7 +23,7 @@ python3 -c 'import yaml' 2>/dev/null || { echo "need python3 with PyYAML (pip3 i
 if command -v helm >/dev/null 2>&1; then
   helm() { command helm "$@"; }
 elif command -v docker >/dev/null 2>&1; then
-  helm() { docker run --rm -v "$here:/work:ro" -w /work "alpine/helm:${HELM_IMAGE_TAG:-3.16.3}" "$@"; }
+  helm() { docker run --rm -i -v "$here:/work:ro" -w /work "alpine/helm:${HELM_IMAGE_TAG:-3.16.3}" "$@"; }
   chart="rations"
 else
   echo "need helm or docker" >&2
@@ -188,8 +188,8 @@ own=(--namespace ns --set partitions=2 --set persistence.enabled=true --set node
 grows=(--set autoGrow.enabled=true --set autoGrow.maxPartitions=4)
 render rel "$chart" "${own[@]}" >"$before"
 render rel "$chart" "${own[@]}" "${grows[@]}" | check autogrow "$before"
-render rel "$chart" --set partitions=1 --set autoGrow.enabled=true --set autoGrow.maxPartitions=1 | check full_max
-render rel "$chart" --set partitions=4 "${grows[@]}" | check full_max
+render rel "$chart" --set partitions=1 --set autoGrow.enabled=true --set autoGrow.maxPartitions=1 | check full_max 1
+render rel "$chart" --set partitions=4 "${grows[@]}" | check full_max 4
 render rel "$chart" "${grows[@]}" --set rbac.create=false --set serviceAccount.create=false \
   --set autoGrow.serviceAccountName=mine | check own_account
 no_hooks="$(render rel "$chart" --no-hooks "${grows[@]}")"
@@ -198,6 +198,41 @@ if grep -q 'remove-added\|kind: Job' <<<"$no_hooks"; then
   echo "unexpected objects of the uninstall without hooks" >&2
   exit 1
 fi
+
+echo "== a PodDisruptionBudget per partition, unless it is turned off or there is one replica"
+two=(--namespace ns --set partitions=2)
+render rel "$chart" "${two[@]}" >"$before"
+check disruption 2 <"$before"
+# A release of an older chart has no such value (`helm upgrade --reuse-values`).
+render rel "$chart" "${two[@]}" --set podDisruptionBudget=null | check disruption 2
+render rel "$chart" "${two[@]}" "${grows[@]}" | check disruption 4
+no_budgets="$(render rel "$chart" "${two[@]}" --set podDisruptionBudget.enabled=false)"
+check disruption 0 <<<"$no_budgets"
+for more in podDisruptionBudget.enabled=true autoGrow.enabled=true,autoGrow.maxPartitions=4; do
+  render rel "$chart" "${two[@]}" --set replicas=1 --set "$more" | check disruption 0
+done
+
+echo "== the NetworkPolicy is off by default; on, it admits the cluster and the clients that are named"
+clients='[{"podSelector":{"matchLabels":{"app":"shop"}}},{"namespaceSelector":{}},{"ipBlock":{"cidr":"10.0.0.0/8"}}]'
+check network_policy <"$before"
+render rel "$chart" "${two[@]}" --set networkPolicy=null | check network_policy
+render rel "$chart" "${two[@]}" --set networkPolicy.enabled=true | check network_policy 50051
+with_policy="$(render rel "$chart" "${two[@]}" --set networkPolicy.enabled=true --set-json "networkPolicy.allowFrom=$clients")"
+check network_policy 50051 "" "$clients" <<<"$with_policy"
+render rel "$chart" "${two[@]}" "${grows[@]}" --set port=6000 --set networkPolicy.enabled=true |
+  check network_policy 6000 rel-controller
+
+echo "== neither the budgets nor the NetworkPolicy change a StatefulSet, so no pod restarts"
+check same_sets "$before" <<<"$no_budgets"
+check same_sets "$before" <<<"$with_policy"
+
+echo "== the tests of both with more kinds of values, and of the notes"
+tests=()
+for name in disruption network_policy no_restart; do
+  python3 -B "$here/${name}_test.py" &
+  tests+=($!)
+done
+for test in "${tests[@]}"; do wait "$test"; done
 
 echo "== the template for the controller is what the chart renders, with every kind of value"
 cat >"$before.values" <<'VALUES'

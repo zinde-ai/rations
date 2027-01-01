@@ -1,6 +1,6 @@
 .PHONY: help build test test-changed lint fmt-check docs dictionaries notices soak soak-measure bench bench-grpc go-build go-test go-client-tools go-client-proto go-client-proto-check go-client-test
 .PHONY: playground-local playground playground-up playground-status playground-test playground-down
-.PHONY: docker-smoke helm-test grow-test alerts-test e2e failover-test
+.PHONY: docker-smoke helm-test grow-test alerts-test e2e failover-test drain-test
 
 # AgentX worktrees are short-lived; incremental caches there grow to tens of GB.
 ifneq (,$(findstring /.agentx/worktrees/,$(CURDIR)))
@@ -119,3 +119,6 @@ e2e: ## Run the Kubernetes end-to-end suite
 
 failover-test: ## Measure how long writes and reads fail when a master is killed, deleted or drained, on a kind cluster of its own (RUNS=5)
 	@deploy/failover/run.sh
+
+drain-test: ## Drain every node in turn and check that no partition loses its data, on a kind cluster of its own
+	@deploy/helm/drain.sh

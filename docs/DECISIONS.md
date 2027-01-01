@@ -1435,6 +1435,27 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   only with the value that was written: an empty answer of a new master is no recovery.
 - **Decided (picked by Claude, 2027-01-01):** `make failover-test` fails only when a case cannot be measured, not when a
   time is long, because no target is set. It is not part of `make test`, which needs no Kubernetes.
+- **Decided (picked by Claude, 2027-01-01):** the chart makes one PodDisruptionBudget per partition with a fixed
+  `maxUnavailable: 1`. One budget for the whole release could still let all pods of a partition go. It needs no change of
+  the server: a new pod is ready only once it is in sync, so the next eviction waits for it.
+- **Decided (picked by Claude, 2027-01-01):** the budgets are on by default, also when an upgrade with `--reuse-values` does
+  not know the value, because a drain should be safe without extra work.
+- **Decided (picked by Claude, 2027-01-01):** with `replicas: 1` there is no budget. One that allows an eviction protects
+  nothing, and one that forbids it blocks every drain.
+- **Decided (picked by Claude, 2027-01-01):** with `autoGrow` the chart makes the budgets up to `autoGrow.maxPartitions` in
+  advance. A budget without pods does no harm, and the controller needs no new rights and no new code.
+- **Decided (picked by Claude, 2027-01-01):** users with budgets of their own delete them before the upgrade or turn off
+  those of the chart, because Kubernetes refuses to evict a pod that two budgets match. The guide says so.
+- **Decided (picked by Claude, 2027-01-01):** the NetworkPolicy is off by default, and when it is on it is closed to clients
+  until `networkPolicy.allowFrom` names them, as a list of NetworkPolicy peers. All calls share one port, so a policy that
+  is open to everyone would protect nothing. The notes of the chart warn while the list is empty.
+- **Decided (picked by Claude, 2027-01-01):** the NetworkPolicy limits only incoming traffic. Outgoing calls go to the
+  Kubernetes API, DNS, S3 and the receiver of the metrics, whose addresses the chart does not know.
+- **Decided (picked by Claude, 2027-01-01):** drains are tested by a script of their own (`make drain-test`, a `kind` cluster
+  of its own), because `make helm-test` uses a cluster of the user, whose nodes must not be drained.
+- **Decided (picked by Claude, 2027-01-01):** the drain test starts all pods on one worker, because only then would a drain
+  without a budget take a whole partition at once. It looks at ready pods all the time, and at the records and the
+  replicas in sync after the drains, because `ClusterStatus` may name no master for some seconds during a failover.
 
 ## Open questions
 The owner answers each, or an agent chooses (see the top of this file). Delete the line
