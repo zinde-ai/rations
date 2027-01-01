@@ -140,7 +140,7 @@ Every partition should show a `master`, `replicas` with `inSync: true`, and `gen
 on that cluster, by hand and by itself. `make grow-test`, with the same two, lets a cluster grow from 2 to 5 partitions
 while it is written to and pods die, and prints the times. `make e2e` runs the whole story (load, kill a master, kill every pod, check the data) on
 a local `kind` cluster. `make failover-test` measures, on a `kind` cluster of its own, how long writes and reads fail
-when the master is killed, deleted or its node drained. `make drain-test` drains the nodes of another one in turn and
+when the master is killed, deleted, its node drained or its node frozen. `make drain-test` drains the nodes of another one in turn and
 checks that no partition loses its data, and that the NetworkPolicy lets only the named clients in.
 
 ### Rights of the pods
@@ -857,8 +857,8 @@ for it.
 | `minInsyncReplicas` | `1` | `--min-insync-replicas` | Fewest in-sync replicas (master not counted) an `ALL` write needs; with fewer it fails with `NOT_ENOUGH_REPLICAS` and is not applied. |
 | `replicaLagMaxMs` | `10000` | `--replica-lag-max-ms` | How far behind (ms) a replica may be and still count as in sync. A value below `leaseDurationMs` counts as `leaseDurationMs`. |
 | `ackTimeoutMs` | `30000` | `--ack-timeout-ms` | How long an `ALL` write waits for its acks before `DEADLINE_EXCEEDED`. Keep it below 35000: a call a pod forwards to another partition's master is cut off after 35 s (not configurable). |
-| `leaseDurationMs` | `10000` | `--lease-duration-ms` | Lifetime of a leader lease after its last renewal. Written to the `Lease` in whole seconds, rounded up. |
-| `leaseRenewMs` | `2000` | `--lease-renew-ms` | Interval between renewals; must be above 0 and below `leaseDurationMs`. |
+| `leaseDurationMs` | `2000` | `--lease-duration-ms` | Lifetime of a leader lease after its last renewal. Written to the `Lease` in whole seconds, rounded up. How to choose it: [Failover](#failover), "The times of the lease". |
+| `leaseRenewMs` | `500` | `--lease-renew-ms` | Interval between renewals; must be above 0 and below `leaseDurationMs`. Keep it at most half of that, or one call to the Kubernetes API that hangs can cost a master its lease. |
 | `orphanRestoreMs` | `60000` | `--orphan-restore-ms` | How long a partition may have no pod that may take its lease before a pod takes it over: with `persistence.enabled`, a pod that restarted from a local snapshot leads with its data; with `s3.bucket` (**deprecated**, SPEC §8.3), a pod holding data restores the partition from S3, discarding its own data. Never below `leaseDurationMs`. |
 | `s3.bucket` | `""` | `--s3-bucket` | **Deprecated** (S3 sink). Bucket for log segments and snapshots. Empty turns the sink and the restore off, and the other `s3.*` values, `existingSecret` included, are then ignored (set the credentials through `serviceAccount.annotations` or `extraEnv` if you need them anyway). |
 | `s3.prefix` | `""` | `--s3-prefix` | **Deprecated** (S3 sink). Path prefix inside the bucket. |
@@ -933,8 +933,8 @@ the chart has no value for (through `extraEnv`). The chart sets `--election kube
 | `--election` | `RATIONS_ELECTION` | `none` | `none` (a master unless `--replica-of`) or `kubernetes` (a `Lease` elects the master among the pods). |
 | `--lease-name` | `RATIONS_LEASE_NAME` | `rations-p0-leader` | Name of this partition's `Lease` (`<release>-p<n>-leader`). |
 | `--lease-namespace` | `RATIONS_LEASE_NAMESPACE` | none | Namespace of the `Lease` and of the slot table; the pod's own if not set. |
-| `--lease-duration-ms` | `RATIONS_LEASE_DURATION_MS` | `10000` | Lease lifetime after the last renewal: a master that cannot renew in that time stops writing and a replica takes over. |
-| `--lease-renew-ms` | `RATIONS_LEASE_RENEW_MS` | `2000` | Interval between renewals (and between a replica's looks at the lease). |
+| `--lease-duration-ms` | `RATIONS_LEASE_DURATION_MS` | `2000` | Lease lifetime after the last renewal: a master that cannot renew in that time stops writing and a replica takes over. |
+| `--lease-renew-ms` | `RATIONS_LEASE_RENEW_MS` | `500` | Interval between renewals (and between a replica's looks at the lease, which it also looks at when it runs out). |
 | `--orphan-restore-ms` | `RATIONS_ORPHAN_RESTORE_MS` | `60000` | **Deprecated** (S3 sink). How long the lease may stay expired with no pod allowed to take it before a pod that holds data restores the partition from S3 and discards its data (at least the lease duration; needs `--s3-bucket`). |
 | `--s3-bucket` | `RATIONS_S3_BUCKET` | none | **Deprecated** (S3 sink). Bucket for segments and snapshots; without it nothing is uploaded and nothing restores. Credentials come from the usual `AWS_*` variables or the pod's IAM role. |
 | `--s3-prefix` | `RATIONS_S3_PREFIX` | none | **Deprecated** (S3 sink). Path prefix inside the bucket (empty by default). |
@@ -1081,14 +1081,14 @@ A query over several partitions has no global snapshot: each partition answers c
 
 ## Failover
 
-What happens when a master pod dies (chart defaults: lease 10 s, renewed every 2 s):
+What happens when a master pod dies (chart defaults: lease 2 s, renewed every 0.5 s):
 
 1. The master stops renewing. For each other pod its lease runs out `leaseDurationMs` after that pod first
    saw the last renewal, which is up to `leaseRenewMs` after the renewal itself; until a new master leads,
    writes and index changes of the partition fail with `UNAVAILABLE`. **Reads go on:** a replica that had caught up
    answers them, also those with `MASTER`, the default. Such an answer may miss the last writes, and nothing
    in it says so. The replica stays ready for this.
-2. A replica whose last verdict "in sync" names the **last renewal** of the lease takes it once it has run out.
+2. A replica whose last verdict "in sync" names the **last renewal** of the lease takes it at the moment it runs out.
    Only such a replica may, so no `ALL`-acknowledged write is lost. The verdict may be of any age, so it keeps
    this right while it waits for the lease of a dead master to run out. An `ALL` write that still waits for a
    silent replica when the master's lease ends is not acknowledged: it fails with `DEADLINE_EXCEEDED`. The new
@@ -1099,7 +1099,8 @@ What happens when a master pod dies (chart defaults: lease 10 s, renewed every 2
      trip; longer for a replica that is behind, in a full sync or follows a master of an older version that names
      no renewal on the stream. **What is left of the gap:** if the master dies after a renewal and before a
      replica has the answer to its next report, or that report is lost, the replica does not take over. If no
-     replica has such a verdict, see "Master dies while no replica is in sync" below.
+     replica has such a verdict, see "Master dies while no replica is in sync" below. This moment comes with each
+     renewal, so more often with a short `leaseRenewMs`.
    - A replica that follows a master of an **older version**, which names no renewal, never takes over
      automatically.
 3. The generation rises with reason `failover`. The other pods follow the new master, and reads go to it as
@@ -1117,9 +1118,31 @@ What happens when a master pod dies (chart defaults: lease 10 s, renewed every 2
 5. Routing pods find the new master by trying the partition's pods and retry once after
    `forwardRetryMs`. For clients that retry on `UNAVAILABLE`, writes see only a pause.
 
-Plan for `leaseDurationMs` plus twice `leaseRenewMs` (14 s with the defaults): one interval until the last renewal
-is seen, one until the next look at the lease. Measured times for a master that is killed, deleted or drained:
-[Benchmarks](BENCHMARKS.md#failover).
+Plan for `leaseDurationMs` plus `leaseRenewMs` (the time until the last renewal is seen) and a moment for the takeover:
+under 3 s with the defaults, also if the master is frozen or its node is gone. This is for calls that reach a living pod.
+An app whose own connection goes to the failed pod may need longer to notice. Measured times for a master that is
+killed, deleted, drained or frozen: [Benchmarks](BENCHMARKS.md#failover).
+
+**The times of the lease.** A short lease brings writes back sooner, and a long one bears a longer absence of the
+Kubernetes API:
+
+- With the defaults writes pause when the API is away for more than about 1.5 s, and come back once it answers. If
+  your API is often slow, go back to a lease of 10 s renewed every 2 s. Writes are then away for up to about 12 s after a
+  crash. Do the same if you use the deprecated S3 sink and your API is often slow: an empty pod may restore from S3,
+  without the last writes, twice `leaseDurationMs` after the last renewal.
+
+  ```sh
+  helm upgrade rations deploy/helm/rations --namespace rations --reuse-values \
+    --set leaseDurationMs=10000 --set leaseRenewMs=2000
+  ```
+
+- **Always set both values together.** A release that sets both itself, or is upgraded with `--reuse-values`, keeps the
+  times it has. To get those of the chart, set `leaseDurationMs=2000` and `leaseRenewMs=500` in the same way.
+- If you set only one and upgrade without `--reuse-values`, the other one comes from the chart, and the two may not fit
+  together. With only `leaseRenewMs` at 2000 or more, the lease lasts 2000 ms: the renew interval is not below it, and the
+  server refuses to start with `--lease-renew-ms (2000) must be above 0 and below --lease-duration-ms (2000)`. With only
+  `leaseDurationMs=10000` the server starts and renews every 500 ms, four times as often as with 2000.
+- Pods with different times work side by side during the upgrade: a lease lasts as long as its holder wrote into it.
 
 **The clocks of the nodes do not matter for the election:** each pod measures the time since it saw the last
 renewal by itself, and never compares the `renewTime` in the `Lease` with its clock. They do matter for the expiry of
@@ -1127,10 +1150,11 @@ records (see [Known limits](#known-limits)), so keep them in sync (NTP) all the 
 
 Other cases:
 
-- **A master that loses the Kubernetes API** cannot renew; after `leaseDurationMs` it stops writing and
-  feeding replicas (it still answers `MASTER` reads). An API outage longer than that stops every
-  partition's writes. Running pods keep the slot table they have; a pod that starts waits for the API
-  before it serves. If the outage begins just as slots change owner, reads and writes of keys in those
+- **A master that loses the Kubernetes API** cannot renew; `leaseDurationMs` after its last renewal began it stops
+  writing and feeding replicas (it still answers `MASTER` reads). So an API outage of more than about `leaseDurationMs`
+  less `leaseRenewMs` (1.5 s with the defaults) stops every partition's writes. They go on once the API answers. A single
+  call that hangs does not: with the defaults the master gives it up after 0.75 s and tries again at once. Running pods
+  keep the slot table they have; a pod that starts waits for the API before it serves. If the outage begins just as slots change owner, reads and writes of keys in those
   slots, index changes, and searches and other reads over all keys fail with `UNAVAILABLE` until the API
   answers again. Reads and writes of other keys go on, but if the master of the partition that gives the
   slots away changes meanwhile, the new one answers nothing for that partition until then.
@@ -1146,15 +1170,16 @@ Other cases:
 - **All pods of a partition are killed, or the only one with `replicas: 1` crashes:** a pod that starts cannot know when
   the last renewal was, so it waits a whole `leaseDurationMs` from its first look until the lease has run out for
   it. Only then `orphanRestoreMs` begins, or the `leaseDurationMs` before a restore from S3. Until a pod leads
-  again it takes, after the pods have started, up to `leaseDurationMs` + `orphanRestoreMs` (70 s with the defaults)
-  with local snapshots and twice `leaseDurationMs` (20 s) with the S3 sink, plus a few seconds and the load. After a
+  again it takes, after the pods have started, up to `leaseDurationMs` + `orphanRestoreMs` (62 s with the defaults)
+  with local snapshots and twice `leaseDurationMs` (4 s) with the S3 sink, plus a few seconds and the load. After a
   clean shutdown the first wait is not needed.
 - **Clean shutdown** (SIGTERM: rolling update, pod delete, node drain): the master stops taking writes,
   keeps feeding replicas for up to 2 s until each in-sync replica has its newest entry and a verdict that
   names the last renewal, releases the `Lease`, and stops. An in-sync replica with that verdict takes the lease
   at its next attempt (within `leaseRenewMs`); one without it does not. The release keeps the name of the
   renewal in the lease; after a release by an older version, a replica compares with the last renewal it saw.
-  If the release fails or the pod is killed, the lease runs out as in a crash. Every wait has a limit: the final
+  If the release fails, the pod is killed, or the waits before it outlast the lease, the lease runs out as in a
+  crash. Every wait has a limit: the final
   snapshot begins at most 15 s after the signal, and calls that still run 5 s after the hand-over are cut off.
   A server without elections stops its writes in the same way. An acknowledged write (`LEADER` or `ALL`) is in the final snapshot.
   A pod that is still loading its snapshot stops at once and writes none.
@@ -1170,15 +1195,19 @@ Other cases:
   stopped: <reason>`. It tries again after a random wait of 50 to 100 ms that doubles with each failure, up to 2.5 to
   5 s, and starts over once it gets further (a complete full sync, applied entries, caught up) or the master changes.
 - **The Kubernetes API is slow while a pod leads with its local snapshot:** marking the recovery in the
-  `Lease` ends at the latest half of `leaseDurationMs - leaseRenewMs` (4 s with the defaults) after the pod
+  `Lease` ends at the latest half of `leaseDurationMs - leaseRenewMs` (0.75 s with the defaults) after the pod
   asked for the lease. Then the pod logs
   `recovery from a local snapshot: marking it in the lease timed out` and stays master; the generation may not rise.
 - **Network partition:** a master cut off from the API loses writes after the lease duration; a master
   cut off from its replicas keeps accepting `LEADER` writes (and `ALL` writes fail with
   `NOT_ENOUGH_REPLICAS` once they are out of sync). A replica cut off from a master that lives answers no reads and
-  is not ready after about one lease duration.
+  is not ready after about one lease duration (2 s with the defaults).
 - **A pod is silent** (its node is gone, or the network drops its packets): the other pods ping it, notice it after about
-  5 s and send reads elsewhere. A write that was on its way to it then fails and may have been applied.
+  5 s and send reads elsewhere. A write that was on its way to it then fails and may have been applied. Later writes do
+  not wait for that: a pod that gets no answer to a write for 0.5 s asks the target for a sign of life, and without one in
+  another 0.5 s it sends later writes to the other pods of the partition first. They fail with `UNAVAILABLE` until one of
+  those leads. The silent pod gets writes again once it gives a sign of life. A master that is only slow does, and keeps
+  its writes.
 
 ## Local snapshots (persistent volumes)
 

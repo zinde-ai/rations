@@ -43,8 +43,8 @@ replicaLagMaxMs: 10000
 ackTimeoutMs: 30000
 
 # Leader election with a Lease per partition, named <fullname>-p<n>-leader.
-leaseDurationMs: 10000
-leaseRenewMs: 2000
+leaseDurationMs: 2000
+leaseRenewMs: 500
 # A partition with no pod allowed to take the lease (master died, no replica in sync) is
 # taken over after this long: by a pod that restarted from a local snapshot (persistence
 # below, T067), or restored from S3, replacing a pod's own data.

@@ -517,7 +517,7 @@ To send a file, copy the line under **Request JSON** of an import preview.
 ## Scenarios
 
 Hands-on failure experiments. Times are seconds after the button press, as read from the timeline (it
-refreshes about every second), with chart defaults (lease 10 s, renew 2 s) on a laptop; yours will differ,
+refreshes about every second), with chart defaults (lease 2 s, renew 0.5 s) on a laptop; yours will differ,
 the shapes should not. First make a dataset with some rows on the Datasets page; "keep writing" below means
 the **Write load** card on the same page as the buttons. `p0-0` means the pod `rations-p0-0`.
 
@@ -527,7 +527,7 @@ the **Write load** card on the same page as the buttons. `p0-0` means the pod `r
 2. **Kill the master (failover).** **Kill master** on partition 0. A brief red banner, then a replica that was
    in sync takes over: new LEADER badge, term + 1, generation + 1 with reason `failover`; the old pod returns
    as a replica. New master in about 2 s because a deleted pod hands the lease over on SIGTERM; a real crash
-   (SIGKILL, out of memory, a lost node) would wait for the lease to run out, up to 14 s
+   (SIGKILL, out of memory, a lost node) would wait for the lease to run out, just under 3 s
    (`OPERATIONS.md`, "Failover"). **Crash (grace 0)** is just as fast: the kubelet still sends SIGTERM first.
    The playground cannot show a lease expiry.
 3. **Kill the master while `acks=all` writes run.** The Write load card cannot choose `acks`, so
@@ -543,7 +543,7 @@ the **Write load** card on the same page as the buttons. `p0-0` means the pod `r
    there afterwards. The other partition is unaffected.
 4. **Kill all pods of one partition (restore).** **Kill all pods**. The partition goes dark; the pods come back
    empty; one takes the lease after the old one expired, restores (blue) from S3 and leads with generation + 1,
-   reason `restore` (about 12 s with 65,000 records); the others full-sync. The last second of writes may be
+   reason `restore` (about 12 s with 65,000 records, measured with a lease of 10 s); the others full-sync. The last second of writes may be
    gone. The master's LSN is lower afterwards: a restored master numbers its log anew.
 5. **Kill every pod.** **Delete every pod...** and confirm. As scenario 4 for every partition at once.
 6. **Stop MinIO during writes, start it again.** Keep writing, **Stop** MinIO, wait, **Start**. Writes are not
