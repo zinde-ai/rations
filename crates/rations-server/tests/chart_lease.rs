@@ -87,3 +87,25 @@ fn times_that_a_user_sets_win() {
         );
     }
 }
+
+/// What the guide says of a release that sets only one of the two values, next to the chart's default.
+#[test]
+fn the_guide_says_what_happens_if_only_one_time_is_set() {
+    let times = |flag: &str| ServerConfig::parse_from(["rations-server", flag]).election_config();
+    let guide = chart("../../../docs/OPERATIONS.md");
+    let guide = guide.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(guide.contains("Always set both values together."));
+
+    assert!(times("--lease-renew-ms=1999").is_ok());
+    let refused = times("--lease-renew-ms=2000").unwrap_err();
+    assert!(
+        guide.contains(&format!("refuses to start with `{}`", refused.0)),
+        "the guide does not quote: {}",
+        refused.0
+    );
+
+    let long = times("--lease-duration-ms=10000").unwrap();
+    assert_eq!(long.renew_interval, Duration::from_millis(500));
+    assert!(guide
+        .contains("With only `leaseDurationMs=10000` the server starts and renews every 500 ms"));
+}
