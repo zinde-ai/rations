@@ -49,3 +49,47 @@ fn the_guide_no_longer_says_that_the_chart_makes_no_budget_or_network_policy() {
         assert!(!guide.contains(old), "the guide still says: {old}");
     }
 }
+
+#[test]
+fn the_example_of_an_address_range_is_narrow_and_warns_about_the_pods() {
+    for path in ["docs/OPERATIONS.md", "deploy/helm/rations/values.yaml"] {
+        // The comments of the values file wrap as the text of the guide does.
+        let text = words(path).replace(" # ", " ");
+        let ranges: Vec<&str> = text
+            .split("ipBlock: {cidr: ")
+            .skip(1)
+            .filter_map(|rest| rest.split('}').next())
+            .collect();
+        assert!(!ranges.is_empty(), "{path} has no example of an ipBlock");
+        for range in ranges {
+            let (address, bits) = range.split_once('/').expect("a range");
+            let address: std::net::Ipv4Addr = address.parse().expect("an address");
+            let bits: u8 = bits.parse().expect("the bits of the range");
+            assert!(bits >= 24, "{path}: {range} is not narrow");
+            // Clusters take the addresses of their pods from the private ranges.
+            assert!(!address.is_private(), "{path}: {range} may be pods");
+        }
+        assert!(
+            text.contains("must not cover") && text.contains("could let every pod connect"),
+            "{path} does not say that the range must not cover the pods"
+        );
+    }
+}
+
+#[test]
+fn the_guide_says_that_a_drain_waits_for_a_pod_that_stays_not_ready() {
+    let guide = words("docs/OPERATIONS.md");
+    let install = guide
+        .split("**Node drains.**")
+        .nth(1)
+        .and_then(|rest| rest.split("**NetworkPolicy.**").next())
+        .expect("the part about node drains");
+    for said in [
+        "not ready",
+        "crash loop",
+        "never gets in sync",
+        "cannot be drained until",
+    ] {
+        assert!(install.contains(said), "the guide does not say: {said}");
+    }
+}
