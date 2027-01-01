@@ -353,7 +353,7 @@ impl pb::rations_server::Rations for RationsService {
     ) -> Result<Response<pb::SearchResponse>, Status> {
         let limit = self.limit(&request, request.get_ref().timeout_ms);
         let (node, request) = (Arc::clone(&self.node), request.into_inner());
-        let work = async move { typed::search::search(&node, request).await };
+        let work = Box::pin(async move { typed::search::search(&node, request).await });
         let answer = limit.hold(async { apart(work).await? }).await;
         answer.map(Response::new)
     }
@@ -364,7 +364,7 @@ impl pb::rations_server::Rations for RationsService {
     ) -> Result<Response<pb::AggregateResponse>, Status> {
         let limit = self.limit(&request, request.get_ref().timeout_ms);
         let (node, request) = (Arc::clone(&self.node), request.into_inner());
-        let work = async move { typed::aggregate::aggregate(&node, request).await };
+        let work = Box::pin(async move { typed::aggregate::aggregate(&node, request).await });
         let answer = limit.hold(async { apart(work).await? }).await;
         answer.map(Response::new)
     }
@@ -377,10 +377,10 @@ impl pb::rations_server::Rations for RationsService {
         let aggregate = request.get_ref().aggregate.as_ref();
         let limit = self.limit(&request, aggregate.and_then(|a| a.timeout_ms));
         limit
-            .hold(typed::aggregate::aggregate_cursor(
+            .hold(Box::pin(typed::aggregate::aggregate_cursor(
                 &self.node,
                 request.into_inner(),
-            ))
+            )))
             .await
             .map(Response::new)
     }

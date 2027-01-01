@@ -660,19 +660,50 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   - Only these queries stop waiting for a thread or an index change at their limit. Writes keep their rules, whole or not
     at all.
   - A limit above one year counts as one year, because the clock cannot hold every value that is allowed.
-- **Decided (picked by Claude, 2027-01-01):** the cost of this to queries without a limit is accepted as within the 3% target.
-  The queries of `make bench-grpc`, with 8 clients, use this much processor time per call without and with the
-  change (median of 12 paired runs; the last column is the median of the differences within a pair). Time on the clock was no
-  measure: other programs kept the machine busy, and even the writes, which did not change, swung by more than 30%.
+- **Decided (picked by Claude, 2027-01-01):** the cost of the time limit to queries is accepted.
+  - **Queries without any limit** stay within the 3% target: no `timeout_ms` and no deadline of the call.
+  - **Queries with the 10 s deadline that both clients send by default**, and no `timeout_ms`, are the normal case. They have a
+    limit, so they take the task of their own described above, and the calling thread reads the shards. With 8 clients
+    at once the server answers 6% to 35% more of them. Some cost more than 3% all the same: on one partition the sorted range
+    search and the aggregations take 4% to 5% longer for a single client (12 to 16 µs), and the aggregations
+    and the sorted search on three partitions use 3% to 7% more processor time.
+  - Measured with the queries of `make bench-grpc` in a release build, on a quiet machine with 16 CPUs: 10,000 hashes, all
+    pods in one process, and nothing that reaches its limit. "Before" is commit `1af11aa`, which only validates
+    `timeout_ms`. "After" is the server with all that is described above: the limit on every partition, the task of its own and
+    the state of a call in one box. Without that box the state was copied several times, which cost time also without a limit.
+  - The time of a call is the median for one client. Calls per second and processor time per call are with 8 clients.
+    Each value is the median of 8 rounds that alternate before and after, and each change the median of the changes
+    within a round.
 
-  | Query | 1 partition | | 3 partitions | |
+  | Query with a 10 s deadline | Partitions | Time of a call | | Calls per second | | Processor time | |
+  |---|---|---|---|---|---|---|---|
+  | Search by tag | 1 | 333 → 331 µs | −1.4% | 7096 → 7993 | +12.7% | 1664 → 1635 µs | −1.8% |
+  | Search by word | 1 | 369 → 376 µs | +1.4% | 6628 → 7511 | +13.2% | 1755 → 1743 µs | −0.8% |
+  | Search by range, sorted | 1 | 215 → 227 µs | +5.4% | 11547 → 12817 | +11.1% | 923 → 944 µs | +2.6% |
+  | Aggregation with count and sum | 1 | 235 → 248 µs | +5.3% | 10022 → 11079 | +10.6% | 1104 → 1155 µs | +4.5% |
+  | Aggregation with average and filter | 1 | 239 → 253 µs | +5.3% | 9920 → 10926 | +10.1% | 1110 → 1162 µs | +4.6% |
+  | The same with count and sum, by cursor | 1 | 311 → 327 µs | +4.1% | 8043 → 8542 | +6.1% | 1282 → 1367 µs | +6.6% |
+  | Search by tag | 3 | 774 → 739 µs | −4.1% | 2821 → 3797 | +34.9% | 4454 → 3694 µs | −17.6% |
+  | Search by word | 3 | 837 → 818 µs | −2.4% | 2624 → 3460 | +31.0% | 4778 → 4070 µs | −14.6% |
+  | Search by range, sorted | 3 | 429 → 436 µs | +1.6% | 6840 → 7475 | +9.2% | 1749 → 1810 µs | +3.4% |
+  | Aggregation with count and sum | 3 | 446 → 449 µs | +0.4% | 5930 → 6586 | +11.1% | 2025 → 2095 µs | +3.4% |
+  | Aggregation with average and filter | 3 | 459 → 459 µs | +0.9% | 5877 → 6546 | +11.0% | 2037 → 2106 µs | +3.3% |
+  | The same with count and sum, by cursor | 3 | 565 → 574 µs | +1.3% | 5131 → 5477 | +6.7% | 2281 → 2400 µs | +5.4% |
+
+  | Query without any limit | Partitions | Time of a call | Calls per second | Processor time |
   |---|---|---|---|---|
-  | Search by tag | 1362 → 1342 µs | 0.0% | 4059 → 4139 µs | +2.1% |
-  | Search by word | 1550 → 1555 µs | +0.2% | 4422 → 4495 µs | +1.4% |
-  | Search by range, sorted | 1130 → 1131 µs | +0.9% | 2135 → 2159 µs | +1.0% |
-  | Aggregation with count and sum | 1375 → 1377 µs | −0.1% | 2615 → 2612 µs | −0.1% |
-  | Aggregation with average and filter | 1375 → 1386 µs | +0.4% | 2718 → 2728 µs | −0.2% |
-  | The same with count and sum, by cursor | 1531 → 1526 µs | +0.3% | 2804 → 2850 µs | +0.5% |
+  | Search by tag | 1 | +0.0% | −0.1% | −0.1% |
+  | Search by word | 1 | +0.9% | −0.1% | −0.5% |
+  | Search by range, sorted | 1 | +1.6% | +0.2% | −0.2% |
+  | Aggregation with count and sum | 1 | −0.6% | +0.5% | −0.4% |
+  | Aggregation with average and filter | 1 | +0.3% | +0.1% | −0.4% |
+  | The same with count and sum, by cursor | 1 | −0.8% | +0.3% | −0.4% |
+  | Search by tag | 3 | +0.6% | −0.1% | +0.9% |
+  | Search by word | 3 | −0.3% | −1.5% | +1.4% |
+  | Search by range, sorted | 3 | +0.4% | −0.4% | +1.3% |
+  | Aggregation with count and sum | 3 | −1.8% | −0.9% | +0.9% |
+  | Aggregation with average and filter | 3 | −1.5% | −0.2% | +0.9% |
+  | The same with count and sum, by cursor | 3 | −0.1% | −0.5% | +1.0% |
 - **Decided (picked by Claude, 2026-12-31):** Option-acceptance tests use generous limits and
   retain exact result checks. Expired deadlines prove loop checks deterministically. A release
   query measures the cancellation latency on a million records.

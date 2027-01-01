@@ -937,7 +937,7 @@ impl pb::internal_server::Internal for InternalService {
                     Access::Read => QueryLimit::of_part(&metadata),
                     _ => QueryLimit::default(),
                 };
-                let part = self.index_command(&metadata, args, &name, access);
+                let part = Box::pin(self.index_command(&metadata, args, &name, access));
                 let reply = limit.hold(part).await?;
                 return Ok(Response::new(crate::commands::keys::to_proto(&reply)));
             }

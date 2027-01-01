@@ -74,7 +74,7 @@ pub(crate) async fn run_on(
         // The pod asked keeps the rows and hands them out in batches (T111).
         Some(options) => {
             let asked = Arc::clone(node);
-            let rows = async move { outcome(&asked, &aggregation, &command, same).await };
+            let rows = Box::pin(async move { outcome(&asked, &aggregation, &command, same).await });
             let rows = async {
                 let made = apart(rows).await;
                 made.unwrap_or_else(|status| Err(super::keys::status_reply(&status, false)))

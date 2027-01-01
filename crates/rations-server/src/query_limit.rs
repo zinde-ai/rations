@@ -15,6 +15,7 @@
 //! What runs without a limit, such as every write, is not changed by this.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use rations::wire::Deadline;
@@ -158,7 +159,8 @@ impl QueryLimit {
     }
 
     /// Runs the call `work` under this limit, and gives it up when the limit passes: also while it waits for
-    /// a pod that says nothing.
+    /// a pod that says nothing. The state of a query is large and would be copied several times here, so it comes
+    /// in a box.
     pub(crate) async fn hold<T>(
         self,
         work: impl Future<Output = Result<T, Status>>,
@@ -197,7 +199,7 @@ impl QueryLimit {
 /// step of it. The task ends with the future that waits for it, at its next `await`; what it does until then
 /// ends at the limit by itself. So `work` may leave nothing behind, such as an open cursor.
 pub(crate) async fn apart<T: Send + 'static>(
-    work: impl Future<Output = T> + Send + 'static,
+    work: Pin<Box<impl Future<Output = T> + Send + 'static>>,
 ) -> Result<T, Status> {
     let limit = QueryLimit::current();
     if limit.0.is_none() {
@@ -275,11 +277,11 @@ mod tests {
         let limit = QueryLimit::of_call(&AckConfig::default(), &MetadataMap::new(), Some(50));
         let (release, released) = std::sync::mpsc::channel::<()>();
         // A step that never looks at the clock, and ends only once the error is there.
-        let work = async move {
+        let work = Box::pin(async move {
             let _ = released.recv_timeout(Duration::from_secs(60));
             assert!(QueryLimit::current().check().is_err());
             Ok(())
-        };
+        });
         let status = limit.hold(async { apart(work).await? }).await.unwrap_err();
         assert!(release.send(()).is_ok(), "the step ended first");
         assert!(status.message().contains("timeout_ms"), "{status:?}");
