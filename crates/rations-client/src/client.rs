@@ -92,11 +92,20 @@ impl Deadline {
 
     /// The error of a call that ran out of time, with why its last finished try failed.
     fn passed(&self, last: Option<&Error>) -> Error {
-        let mut message = format!("the call did not finish within {:?}", self.limit);
-        if let Some(last) = last {
-            message.push_str(&format!("; the try before failed with {last}"));
+        let message = format!("the call did not finish within {:?}", self.limit);
+        out_of_time(Error::new(Code::DeadlineExceeded, message), last)
+    }
+}
+
+/// Adds to a `DEADLINE_EXCEEDED` why the try before failed, if there was one. A query that passed its
+/// own `timeout_ms` keeps its error.
+fn out_of_time(error: Error, last: Option<&Error>) -> Error {
+    match last {
+        Some(last) if error.code() == Code::DeadlineExceeded && !error.is_query_timeout() => {
+            let message = format!("{}; the try before failed with {last}", error.message());
+            Error::new(Code::DeadlineExceeded, message)
         }
-        Error::new(Code::DeadlineExceeded, message)
+        _ => error,
     }
 }
 
@@ -302,7 +311,7 @@ impl Client {
                         Error::from(status.clone())
                     };
                     if !kind.retries(&status) {
-                        return Err(error);
+                        return Err(out_of_time(error, last.as_ref()));
                     }
                     last = Some(error);
                 }
@@ -400,6 +409,29 @@ mod tests {
         let (sets, adds) = (suggest_add_kind(false), suggest_add_kind(true));
         assert!(sets.retries(&unavailable) && sets.retries(&broken) && !sets.retries(&late));
         assert!(!adds.retries(&unavailable) && !adds.retries(&broken) && !adds.retries(&late));
+    }
+
+    /// The pod can see first that the time of the call passed.
+    #[test]
+    fn a_deadline_of_the_pod_says_why_the_try_before_failed() {
+        use rations_proto::{TIME_LIMIT, TIME_LIMIT_QUERY};
+
+        let last = Error::new(Code::Unavailable, "no master");
+        let mut status = Status::deadline_exceeded("no acks");
+        let late = out_of_time(status.clone().into(), Some(&last));
+        assert_eq!(late.code(), Code::DeadlineExceeded);
+        assert!(late.message().starts_with("no acks; ") && late.message().contains("no master"));
+        assert_eq!(
+            out_of_time(status.clone().into(), None).message(),
+            "no acks"
+        );
+
+        let query = TIME_LIMIT_QUERY.parse().unwrap();
+        status.metadata_mut().insert(TIME_LIMIT, query);
+        let query = out_of_time(status.into(), Some(&last));
+        assert!(query.is_query_timeout() && query.message() == "no acks");
+        let wrong = Error::new(Code::InvalidArgument, "x");
+        assert_eq!(out_of_time(wrong.clone(), Some(&last)), wrong);
     }
 
     /// A pod that takes the request and closes the connection without an answer costs `analyze` a

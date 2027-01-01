@@ -15,8 +15,12 @@
 //! connection could be opened, so the request certainly never left, or when the pod says that it
 //! did not start the call, because it is loading its snapshot. One deadline
 //! ([`ClientConfig::timeout`]) covers the whole call: when it passes, or when the server answers
-//! `DEADLINE_EXCEEDED`, the call fails with that code and nothing is tried again. The server is a cache: after an
-//! error, check what you need and reload it from your own source of truth.
+//! `DEADLINE_EXCEEDED`, the call fails with that code and nothing is tried again.
+//!
+//! By default a call is tried for at least 4 seconds, longer than a failover takes, so the calls that are
+//! tried again only take longer while a master is replaced. The calls that would change the result can
+//! still fail then. If the cluster stays down, the error comes after up to 10 seconds. An app that wants it
+//! sooner sets fewer tries ([`RetryPolicy`]). The server is a cache: after an error, check what you need and reload it from your own source of truth.
 //!
 //! ```no_run
 //! use rations_client::{Client, ClientConfig, IndexDefinition, IndexField};

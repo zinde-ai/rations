@@ -131,48 +131,66 @@ func TestRequestLen(t *testing.T) {
 	}
 }
 
+// gRPC spreads the calls and leaves the tries to the client, which tries each method again as its kind says.
 func TestServiceConfig(t *testing.T) {
-	text, err := defaultConfig().serviceConfig()
-	if err != nil {
-		t.Fatal(err)
+	var parsed map[string][]map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(serviceConfig), &parsed); err != nil {
+		t.Fatalf("not JSON: %v\n%s", err, serviceConfig)
 	}
-	var parsed struct {
-		LoadBalancingConfig []map[string]json.RawMessage `json:"loadBalancingConfig"`
-		MethodConfig        []struct {
-			Name        []struct{ Service, Method string }
-			RetryPolicy struct {
-				MaxAttempts          int
-				RetryableStatusCodes []string
+	if _, ok := parsed["loadBalancingConfig"][0]["round_robin"]; !ok || len(parsed) != 1 {
+		t.Fatalf("not only round robin: %s", serviceConfig)
+	}
+
+	for _, attempts := range []int{1, 20} {
+		c := defaultConfig()
+		c.maxAttempts = attempts
+		c.initialBackoff, c.maxBackoff = time.Microsecond, time.Microsecond
+		for method, k := range methodKinds {
+			for _, code := range []codes.Code{codes.Unavailable, codes.Internal} {
+				calls := 0
+				err := c.retry(t.Context(), "/"+serviceName+"/"+method, nil, nil, nil,
+					func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+						calls++
+						return status.Error(code, "x")
+					})
+				want := attempts
+				if k == kindOnce || code != codes.Unavailable {
+					want = 1
+				}
+				if calls != want || status.Code(err) != code {
+					t.Errorf("%s: kind %d, %d calls and %v, want %d", method, k, calls, err, want)
+				}
 			}
 		}
 	}
-	if err := json.Unmarshal([]byte(text), &parsed); err != nil {
-		t.Fatalf("not JSON: %v\n%s", err, text)
-	}
-	if _, ok := parsed.LoadBalancingConfig[0]["round_robin"]; !ok {
-		t.Fatalf("not round robin: %s", text)
-	}
-	retried := map[string]bool{}
-	for _, m := range parsed.MethodConfig[0].Name {
-		retried[m.Method] = true
-	}
-	for method, k := range methodKinds {
-		if retried[method] == (k == kindOnce) {
-			t.Errorf("%s: kind %d, retried %v", method, k, retried[method])
-		}
-	}
-	if p := parsed.MethodConfig[0].RetryPolicy; p.MaxAttempts != 4 || len(p.RetryableStatusCodes) != 1 || p.RetryableStatusCodes[0] != "UNAVAILABLE" {
-		t.Fatalf("retry policy: %s", text)
-	}
+}
 
-	c := defaultConfig()
-	c.maxAttempts = 1
-	text, err = c.serviceConfig()
+// The interceptors of the app see a call once, however often it is tried.
+func TestAnInterceptorOfTheAppRunsOncePerCall(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := `{"loadBalancingConfig":[{"round_robin":{}}]}`; text != want {
-		t.Fatalf("with one attempt: %s", text)
+	fake, server := &failsOnce{}, grpc.NewServer()
+	pb.RegisterRationsServer(server, fake)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	seen := 0
+	count := func(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		seen++
+		return invoke(ctx, method, req, reply, conn, opts...)
+	}
+	c, err := New(t.Context(), "dns:///"+listener.Addr().String(), WithWaitForConnection(),
+		WithDialOptions(grpc.WithChainUnaryInterceptor(count)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	if _, err := c.Search(t.Context(), "ix", "*", nil); err != nil {
+		t.Fatal(err)
+	}
+	if seen != 1 || len(fake.after) != 2 {
+		t.Fatalf("the interceptor saw %d calls of %d requests, want 1 of 2", seen, len(fake.after))
 	}
 }
 

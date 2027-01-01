@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use rations_client::{
     AggregateOptions, Client, ClientConfig, Error, IndexDefinition, IndexField, Order, Reduce,
-    SearchOptions,
+    RetryPolicy, SearchOptions,
 };
 use tokio::task::JoinHandle;
 
@@ -82,7 +82,13 @@ fn reader(read: Read, client: Client, stop: Arc<AtomicBool>) -> JoinHandle<Vec<D
 async fn no_read_fails_while_a_master_is_killed() {
     let cluster = Cluster::start(&Setup::new(3, false, LEASE)).await;
     let pods = cluster.pods.iter().map(|pod| pod.addr().to_string());
-    let client = Client::connect(ClientConfig::new(pods)).await.unwrap();
+    // Few tries: with the default ones a read would outlast the time without a master by waiting.
+    let config = ClientConfig::new(pods).retry(RetryPolicy {
+        max_attempts: 4,
+        max_delay: Duration::from_secs(2),
+        ..RetryPolicy::default()
+    });
+    let client = Client::connect(config).await.unwrap();
     let index = IndexDefinition::new("ix")
         .prefix("d:")
         .field(IndexField::numeric("n").sortable());

@@ -47,8 +47,8 @@ addresses of the pods, so that it can spread its calls over them and go on when 
 - **Timeouts.** One deadline covers the whole call, retries included: 10 seconds by default
   (`ClientConfig::timeout` in Rust, `WithTimeout` in Go, where a context with a deadline replaces
   it). When it passes, the call fails with `DEADLINE_EXCEEDED` and is not tried again, and neither is
-  a call that the server itself answered with `DEADLINE_EXCEEDED`. A write that failed so may have
-  been applied.
+  a call that the server itself answered with `DEADLINE_EXCEEDED`. If an earlier try had failed, the error text
+  says why. A write that failed so may have been applied.
 - **Time limit of a query.** `timeout_ms` (`Timeout` in Go) limits one search, aggregation or opening of a cursor. The
   server stops its work on every partition when it passes, or when the deadline of the call does, and you get
   `DEADLINE_EXCEEDED` and no rows. `is_query_timeout()` in Rust and `IsQueryTimeout(err)` in Go are true only when
@@ -57,15 +57,19 @@ addresses of the pods, so that it can spread its calls over them and go on when 
   `timeout_ms` again, within the deadline of the call. Reading an open cursor has no query limit.
 - **Retries.** Both clients follow one rule. Before the deadline, a call that failed with
   `UNAVAILABLE` (a pod went away, also in the middle of its answer, or a partition is failing over) is tried
-  again on another pod when that is safe. There are at most 4 tries, with growing waits between them (50 ms,
-  doubling, at most 2 s). A read is tried again, and so is a write that gives the same result when done twice
+  again on another pod when that is safe. By default there are at most 20 tries, with growing waits between them
+  (50 ms, doubling, at most 500 ms, each shortened by up to half at random). The waits add up to between 4 and
+  8 seconds, longer than a failover with the chart's default lease takes. A read is tried again, and so is a write that gives the same result when done twice
   (`HashSet`, `HashSetMany`, `HashRemove`, `Delete`, `Expire`, `SuggestAdd` without `incr`, `SetSynonymGroup`).
   A write that would count twice (`HashIncrement`, `HashSetIfAbsent`, `SuggestAdd` with `incr`, creating an
   index or a cursor, reading a cursor, deleting an alias or a synonym group) is never sent a second time once
-  a pod may have started it. It fails with `UNAVAILABLE`, and you decide.
+  a pod may have started it. It fails with `UNAVAILABLE`, also during a failover, and you decide.
+- **A quick error.** If the cluster stays down, your app gets the error after up to 10 seconds. To get it sooner, set
+  fewer tries: `RetryPolicy::max_attempts` in Rust, `WithMaxAttempts` (1 to 100) in Go. With 4 the waits add up to
+  at most 0.35 seconds, and with 1 nothing is tried again. Writes then fail during a failover.
 - **Reads while a master is away.** A replica answers them until a new master leads, with no change in your app.
-  Such an answer may miss the last writes, also your own, and nothing in it says so. Writes still
-  fail with `UNAVAILABLE` until then. See [Failover](OPERATIONS.md#failover).
+  Such an answer may miss the last writes, also your own, and nothing in it says so. Writes that are safe to
+  repeat wait in the client until the new master leads; those that would count twice can fail with `UNAVAILABLE`. See [Failover](OPERATIONS.md#failover).
 - **A pod that is loading its snapshot** has its port open but refuses every call before it starts it. It says so
   with the metadata key `rations-not-started` on its `UNAVAILABLE`. Both clients then try another pod for every kind
   of call, also one that would count twice, with the same number of tries and within the same deadline. Do the same
@@ -579,7 +583,7 @@ for {
 When a missing field ended the rows of an aggregation, `Warnings` of the `AggregateResult` says so; after
 a cursor's last batch, `batch.Result.Warnings` or `cur.Warnings()` does.
 
-Options of the Go client: `WithTimeout`, `WithMaxAttempts` (1 to 5), `WithBackoff`,
+Options of the Go client: `WithTimeout`, `WithMaxAttempts` (1 to 100), `WithBackoff`,
 `WithResolveInterval`, `WithConnectTimeout`, `WithMaxMessageBytes`, `WithWaitForConnection`
 and `WithDialOptions` (TLS credentials, interceptors). The Rust `ClientConfig` has the same
 settings.
