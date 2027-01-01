@@ -1378,6 +1378,23 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   the slowest of 10,000 confirmed writes took 19 ms and 66 ms, and no report to the master failed, so no confirmation
   was seen to be held up. The limit stays under the test's 30 seconds: a write that is on its way when the replica
   dies waits it out before the next one is refused.
+- **Decided (picked by Claude, 2027-01-01):** failover times are measured on a real Kubernetes cluster
+  (`make failover-test`, a `kind` cluster of its own with its own kubeconfig file), because a pod delete and a drain
+  include what Kubernetes does: eviction, the grace period, taking the pod out of the Service. The chart runs with its
+  defaults on three workers, one pod on each, so the times are those without tuning and a drain takes one pod.
+- **Decided (picked by Claude, 2027-01-01):** it breaks the master in three ways, which take different paths in the
+  election: SIGKILL to the process, `kubectl delete pod` with the normal grace period, and `kubectl drain`. Each is
+  measured 5 times by default, because the time depends on where in the renewal interval the failure falls.
+- **Decided (picked by Claude, 2027-01-01):** the time runs from right before the command that causes the failure to the
+  end of the first good call that began after the first failure, because an old master that shuts down can still
+  answer for a moment. A call that got an error failed when the error came. A call that got no answer within its 2 s
+  failed at its start, so that a call that hangs cannot hide 2 s of outage. The time of the last failed call is
+  printed too, because some calls still fail after the first good one.
+- **Decided (picked by Claude, 2027-01-01):** a write and a read start every 50 ms, each on a new connection and without
+  a retry, so that a call that hangs hides nothing. They go to one address in front of all ready pods. The read is good
+  only with the value that was written: an empty answer of a new master is no recovery.
+- **Decided (picked by Claude, 2027-01-01):** `make failover-test` fails only when a case cannot be measured, not when a
+  time is long, because no target is set. It is not part of `make test`, which needs no Kubernetes.
 
 ## Open questions
 The owner answers each, or an agent chooses (see the top of this file). Delete the line

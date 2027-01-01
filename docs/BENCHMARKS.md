@@ -1,7 +1,7 @@
 # Benchmarks
 
 Rations is benchmarked on its own; there is no comparison with other engines. Every number here
-comes from the command next to it, on the machine named, and is **indicative only**: the runs were on a
+comes from the command next to it, on the machine named, and is **indicative only**: unless another machine is named, the runs were on a
 shared 4-vCPU cloud VM where the server and the client share the CPUs. Re-run on your hardware before
 you rely on one, and write the machine and command next to any number you add.
 
@@ -19,6 +19,7 @@ you rely on one, and write the machine and command next to any number you add.
 | `cargo bench -p rations-server --bench restore` | Time to rebuild a partition from the object store (network left out) | `RATIONS_BENCH_RECORDS`, `_TAIL` |
 | `cargo bench -p rations-server --bench free_memory` | Giving back the memory of deleted records: the time for a shard, the longest write and read meanwhile, live heap before, at its peak and after | `RATIONS_BENCH_MIB`, `RATIONS_BENCH_SHARDS`, `RATIONS_BENCH_WRITERS` |
 | `make soak-measure` | How long calls take before, during and after a partition is split | `RATIONS_SOAK_RECORDS`, `RATIONS_SOAK_CALM_SECS` |
+| `make failover-test` | How long writes and reads fail when the master is killed, deleted or its node drained, on a `kind` cluster of its own | `RUNS`, `RECORDS` |
 | `deploy/e2e/run.sh` (`make e2e`) | Failover and full-loss restore on a `kind` cluster with MinIO | `RECORDS`, `TAIL_RECORDS` |
 
 Do not run cargo while a benchmark runs on a small machine: the builds take its CPUs.
@@ -316,12 +317,33 @@ others are from a timer that is not in the repository: 18 rounds that open the f
   1,000,000 records and 10,000 log entries after them restore in about 3.5 s. Add the snapshot download
   (about 0.05 MiB per 1,000 records). The memory savings above bring no gain in time here: the best of each run
   was 3.2 to 3.6 s before them and 3.45 to 3.5 s after.
-- **Failover and full loss** (`deploy/e2e/run.sh`, kind, 2 partitions x 3 pods, chart defaults): a write
-  succeeded again 9.5 s after the master pod was deleted (lease 10 s); after deleting every pod the first query succeeded 22.1 s later, dominated by one lease
-  duration. Both were measured with the earlier rule, by which a pod judged the lease by its `renewTime`; now a pod counts from
-  when it first saw the renewal, so both can take longer (`OPERATIONS.md`, "Failover"). Writes since the last second were lost, as documented.
+- **Full loss** (`deploy/e2e/run.sh`, kind, 2 partitions x 3 pods, chart defaults): after deleting every pod the first
+  query succeeded 22.1 s later, dominated by one lease duration. It was measured with the earlier rule, by which a pod
+  judged the lease by its `renewTime`; now a pod counts from when it first saw the renewal, so it can take longer
+  (`OPERATIONS.md`, "Failover"). Writes since the last second were lost, as documented.
 - **Snapshots under load:** run `snapshot_load` to see write and search latency while snapshots are taken
   every second and back to back.
+
+### Failover
+
+`make failover-test`, run 2027-01-01 on a desktop PC (Intel Core i5-14400F, 16 threads, 30 GiB of memory, Ubuntu 26.04,
+Docker 29.10), 5 runs per case. The `kind` cluster (Kubernetes 1.32.2) has one control-plane node and three workers. The
+chart runs with its defaults (1 partition, 3 pods, `leader` acks, a lease of 10 s renewed every 2 s, no volumes, no
+S3), one pod on each worker, with 10,000 records of 500 bytes. Seconds from the failure to the first good call:
+
+| Master | Write: lowest | Median | Highest | Read: lowest | Median | Highest |
+|---|---:|---:|---:|---:|---:|---:|
+| Process killed (`kill`) | 10.35 | 11.30 | 12.43 | 10.35 | 11.30 | 12.43 |
+| Pod deleted (`delete`) | 0.00 | 1.01 | 1.50 | 0.00 | 1.00 | 1.41 |
+| Node drained (`drain`) | 0.00 | 0.35 | 0.65 | 0.00 | 0.25 | 0.30 |
+
+- **After a crash the others wait for the lease to run out; a master that shuts down gives it back.** That is the
+  difference between `kill` and the other two.
+- `0.00` means that no call failed, in 1 of the 5 deletes and 2 of the 5 drains.
+- **Some calls still fail after the first good one.** The last failed call ended at most 13.35 s after a kill, 2.15 s
+  after a delete and 2.75 s after a drain.
+- A write and a read start every 50 ms, each on a new connection to one address in front of all ready pods, without
+  a retry and with a limit of 2 s. Reads ask the master.
 
 ### Replaying the log against the writes of a master
 

@@ -1,4 +1,4 @@
-//! Records to test a cluster with, which `deploy/helm/test.sh` and `deploy/helm/grow.sh` use:
+//! Records to test a cluster with, which the scripts in `deploy/helm` and `deploy/failover` use:
 //!
 //! * `records load URL N` stores the records 0 to `N - 1` through the pod at `URL`;
 //! * `records check URL N` fails unless a count finds `N` records, and each has its value;
@@ -10,7 +10,13 @@
 //!   records so far;
 //! * `records watch URLS` prints a line for each partition, four times a second: Unix milliseconds,
 //!   partition, data and guard in bytes, slots, the partition that it gives slots to or `-`, the step of
-//!   that or `-`, whether it has memory to free (0 or 1), master, replicas in sync.
+//!   that or `-`, whether it has memory to free (0 or 1), master, replicas in sync;
+//! * `records outage URL` measures how long calls to `URL` fail. It prints `ready` once the record 0 is
+//!   stored and read. From the line `now` on its input until that ends, it starts a write and a read of
+//!   the record every 50 ms, each on a connection of its own. Then it prints a line for the writes and one
+//!   for the reads: `first_good_ms`, when the first good call ended that began after one that failed, and
+//!   `last_failed_ms`, when the last call failed, both counted from `now` and 0 if no call failed. It fails
+//!   if the calls of a kind did not recover.
 //!
 //! A value has 500 bytes, or as many as the environment variable `BYTES` says.
 
@@ -41,6 +47,9 @@ static VALUE_BYTES: LazyLock<usize> = LazyLock::new(|| match std::env::var("BYTE
 const PATIENCE: Duration = Duration::from_secs(120);
 /// How often `watch` asks.
 const EVERY: Duration = Duration::from_millis(250);
+/// How often `outage` starts a write and a read, and how long each may take.
+const PROBE_EVERY: Duration = Duration::from_millis(50);
+const PROBE_LIMIT: Duration = Duration::from_secs(2);
 
 fn key(i: usize) -> String {
     format!("r{i}")
@@ -424,6 +433,158 @@ async fn watch(channels: Vec<Channel>) {
     }
 }
 
+/// The kinds of calls that `outage` makes.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Write,
+    Read,
+}
+
+/// A call of `outage`, with its times since `now`.
+struct Call {
+    kind: Kind,
+    began: Duration,
+    ended: Duration,
+    result: Result<(), Failure>,
+}
+
+/// Why a call of `outage` failed, and since when that is so: a call that never got an answer failed from its
+/// start, or calls that hang would hide for `PROBE_LIMIT` that others are good again. One that got an error
+/// may have been fine until then.
+struct Failure {
+    since: Duration,
+    why: String,
+}
+
+/// Stores the record 0, or reads it and compares its value, on a new connection.
+async fn probe(endpoint: Endpoint, kind: Kind) -> Result<(), String> {
+    let channel = endpoint.connect().await.map_err(|e| e.to_string())?;
+    let mut data = DataClient::new(channel);
+    match kind {
+        Kind::Write => {
+            let stored = data.insert(insert(0, pb::Acks::Unspecified)).await;
+            stored.map(drop).map_err(|e| e.to_string())
+        }
+        Kind::Read => {
+            let request = pb::GetRequest {
+                collection: COLLECTION.into(),
+                key: key(0),
+                ..Default::default()
+            };
+            let found = data.get(request).await.map_err(|e| e.to_string())?;
+            match found.into_inner().fields.first() {
+                Some(field) if field.value == value(0) => Ok(()),
+                _ => Err(format!("{} is lost or wrong", key(0))),
+            }
+        }
+    }
+}
+
+/// Makes a call of `outage`, and notes its times.
+async fn timed(endpoint: Endpoint, kind: Kind, now: Instant) -> Call {
+    let began = now.elapsed();
+    let answer = tokio::time::timeout(PROBE_LIMIT, probe(endpoint, kind)).await;
+    let ended = now.elapsed();
+    let result = match answer {
+        Ok(answer) => answer.map_err(|why| Failure { since: ended, why }),
+        Err(_) => Err(Failure {
+            since: began,
+            why: format!("no answer in {PROBE_LIMIT:?}"),
+        }),
+    };
+    Call {
+        kind,
+        began,
+        ended,
+        result,
+    }
+}
+
+/// When the first good call of the kind ended that began after the first failure, and when the last call
+/// failed. A good call counts only until the input ended.
+fn recovery(calls: &[Call], kind: Kind, input_ended: Duration) -> Result<[Duration; 2], String> {
+    let failed = || {
+        let of_kind = calls.iter().filter(|call| call.kind == kind);
+        of_kind.filter_map(|call| Some((call.ended, call.result.as_ref().err()?)))
+    };
+    let first_failed = failed().map(|(_, failure)| failure.since).min();
+    let last = failed().max_by_key(|(ended, _)| *ended);
+    let (Some(first_failed), Some((last_failed, Failure { why, .. }))) = (first_failed, last)
+    else {
+        return Ok([Duration::ZERO; 2]);
+    };
+    let good = calls.iter().filter(|call| {
+        call.kind == kind
+            && call.result.is_ok()
+            && call.began > first_failed
+            && call.ended <= input_ended
+    });
+    match good.map(|call| call.ended).min() {
+        Some(first_good) => Ok([first_good, last_failed]),
+        None => Err(format!("did not recover, last: {why}")),
+    }
+}
+
+async fn outage(url: &str) -> Result<(), Box<dyn Error>> {
+    let endpoint = Endpoint::from_shared(url.to_owned())?;
+    let collection = pb::CreateCollectionRequest {
+        name: COLLECTION.into(),
+        ..Default::default()
+    };
+    let channel = endpoint.clone().timeout(PROBE_LIMIT).connect_lazy();
+    AdminClient::new(channel)
+        .create_collection(collection)
+        .await?;
+    for kind in [Kind::Write, Kind::Read] {
+        let call = timed(endpoint.clone(), kind, Instant::now()).await;
+        call.result.map_err(|failure| failure.why)?;
+    }
+
+    let (say_now, now) = tokio::sync::oneshot::channel();
+    let (say_end, mut end) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut lines = std::io::stdin().lines().map_while(Result::ok);
+        if lines.any(|line| line.trim() == "now") {
+            let _ = say_now.send(Instant::now());
+            lines.for_each(drop);
+            let _ = say_end.send(Instant::now());
+        }
+    });
+    println!("ready");
+    let now = now.await.map_err(|_| "the input ended without `now`")?;
+
+    let mut under_way = tokio::task::JoinSet::new();
+    let mut tick = tokio::time::interval(PROBE_EVERY);
+    let input_ended = loop {
+        tokio::select! {
+            ended = &mut end => break ended? - now,
+            _ = tick.tick() => {}
+        }
+        for kind in [Kind::Write, Kind::Read] {
+            under_way.spawn(timed(endpoint.clone(), kind, now));
+        }
+    };
+    // A call that hangs now is one that failed.
+    let calls = under_way.join_all().await;
+
+    let mut failures = Vec::new();
+    for (kind, name) in [(Kind::Write, "write"), (Kind::Read, "read")] {
+        match recovery(&calls, kind, input_ended) {
+            Ok([first_good, last_failed]) => println!(
+                "{name} first_good_ms={} last_failed_ms={}",
+                first_good.as_millis(),
+                last_failed.as_millis()
+            ),
+            Err(why) => failures.push(format!("{name}: {why}")),
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; ").into())
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -445,8 +606,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             watch(all(urls)?).await;
             Ok(())
         }
+        ["outage", url] => outage(url).await,
         _ => Err(
-            "usage: records load URL N | check URL N | held URL | write URLS | watch URLS".into(),
+            "usage: records load URL N | check URL N | held URL | write URLS | watch URLS | outage URL"
+                .into(),
         ),
     }
 }

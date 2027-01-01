@@ -105,7 +105,8 @@ Every partition should show a `master`, `replicas` with `inSync: true`, and `gen
 `make helm-test` renders and checks the chart; with `KUBE_CONTEXT` and `IMAGE` set it also adds partitions
 on that cluster, by hand and by itself. `make grow-test`, with the same two, lets a cluster grow from 2 to 5 partitions
 while it is written to and pods die, and prints the times. `make e2e` runs the whole story (load, kill a master, kill every pod, check the data) on
-a local `kind` cluster.
+a local `kind` cluster. `make failover-test` measures, on a `kind` cluster of its own, how long writes and reads fail
+when the master is killed, deleted or its node drained.
 
 ### Rights of the pods
 
@@ -1065,7 +1066,8 @@ What happens when a master pod dies (chart defaults: lease 10 s, renewed every 2
    `forwardRetryMs`. Clients that retry on `UNAVAILABLE` see only a pause.
 
 Plan for `leaseDurationMs` plus twice `leaseRenewMs` (14 s with the defaults): one interval until the last renewal
-is seen, one until the next look at the lease.
+is seen, one until the next look at the lease. Measured times for a master that is killed, deleted or drained:
+[Benchmarks](BENCHMARKS.md#failover).
 
 **The clocks of the nodes do not matter for the election:** each pod measures the time since it saw the last
 renewal by itself, and never compares the `renewTime` in the `Lease` with its clock. They do matter for the expiry of
