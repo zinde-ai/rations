@@ -80,6 +80,10 @@ pub(crate) const PING_TIMEOUT: Duration = Duration::from_secs(3);
 /// are asked too.
 const PATIENCE: Duration = Duration::from_millis(500);
 
+/// How long after a health check whose connection broke the next one is sent: that connection is gone
+/// by then.
+const CHECK_AGAIN_AFTER: Duration = Duration::from_millis(10);
+
 /// The partition that owns `key` in the first slot table of `partitions` partitions:
 /// `slot_of(key) mod partitions`. `partitions` of 0 counts as 1.
 ///
@@ -645,7 +649,7 @@ impl Router {
     /// A pod that gave no answer may still be the master: the connection broke, or it has not
     /// answered yet and could not be reached the last time. So it is asked for a sign of life
     /// ([`is_alive`]) first. With one, its answer to the read is waited for, and no replica is asked to
-    /// stand in.
+    /// stand in. Only the newest check of a pod counts.
     pub(crate) async fn read<T, F, Fut>(
         &self,
         route: &Route,
@@ -662,11 +666,16 @@ impl Router {
             let answer = call(pods[at].channel.clone(), no_master);
             async move { (at, no_master, answer.await) }
         };
-        let look = |at: usize, after: Duration| {
-            let channel = pods[at].channel.clone();
+        // `checks` counts those of the pod in this round.
+        let look = |at: usize, checks: &mut usize, after: Duration| {
+            *checks += 1;
+            let (number, channel) = (*checks, pods[at].channel.clone());
             async move {
                 tokio::time::sleep(after).await;
-                (at, is_alive(channel).await)
+                // On a task of its own, which ends the check also when the read needs it no more. A pod
+                // that gets many calls that are cancelled closes the connection.
+                let alive = tokio::spawn(is_alive(channel)).await;
+                (at, number, alive.unwrap_or(false))
             }
         };
         for round in 0..2 {
@@ -680,6 +689,7 @@ impl Router {
             let mut found = vec![Found::Nothing; pods.len()];
             // Each lost pod is asked only once more, so that the round ends.
             let mut asked_again = vec![false; pods.len()];
+            let mut checks = vec![0; pods.len()];
             let (mut asked, mut looks) = (FuturesUnordered::new(), FuturesUnordered::new());
             loop {
                 if !found.contains(&Found::Awaited) && !found.contains(&Found::Checked) {
@@ -687,7 +697,7 @@ impl Router {
                         found[at] = Found::Awaited;
                         asked.push(ask(at, false));
                         if pods[at].broken.load(Ordering::Relaxed) {
-                            looks.push(look(at, Duration::ZERO));
+                            looks.push(look(at, &mut checks[at], Duration::ZERO));
                         }
                     } else if let Some(at) = found.iter().position(|&f| f == Found::Replica) {
                         // Every pod was asked for a master, and those without an answer give no sign.
@@ -703,7 +713,7 @@ impl Router {
                             match found {
                                 Found::Silent => {
                                     *found = Found::Awaited;
-                                    looks.push(look(at, PATIENCE));
+                                    looks.push(look(at, &mut checks[at], PATIENCE));
                                 }
                                 Found::Refused => *found = Found::Replica,
                                 _ => {}
@@ -715,7 +725,11 @@ impl Router {
                     // Before the signs of life: an answer says more.
                     biased;
                     Some(answered) = asked.next() => answered,
-                    Some((at, alive)) = looks.next() => {
+                    Some((at, number, alive)) = looks.next() => {
+                        // An older check says nothing about the connection that came after it.
+                        if number != checks[at] {
+                            continue;
+                        }
                         match (found[at], alive) {
                             (Found::Awaited, true) => pods[at].broken.store(false, Ordering::Relaxed),
                             (Found::Awaited, false) => found[at] = Found::Silent,
@@ -751,7 +765,7 @@ impl Router {
                     Found::Replica
                 } else if broken && !asked_again[at] {
                     asked_again[at] = true;
-                    looks.push(look(at, Duration::ZERO));
+                    looks.push(look(at, &mut checks[at], Duration::ZERO));
                     Found::Checked
                 } else {
                     Found::Nothing
@@ -779,15 +793,23 @@ enum Found {
     Refused,
 }
 
-/// Whether the pod answers a health check within [`PATIENCE`], whatever it says.
+/// Whether the pod answers a health check within [`PATIENCE`], whatever it says. A check whose
+/// connection breaks is sent again in that time: it may have gone out on one that was ending already.
+/// A pod that cannot be connected to is not alive.
 async fn is_alive(channel: Channel) -> bool {
     let mut health = HealthClient::new(channel);
-    let check = health.check(HealthCheckRequest::default());
-    match tokio::time::timeout(PATIENCE, check).await {
-        Ok(Ok(_)) => true,
-        Ok(Err(status)) => !is_broken(&status),
-        Err(_) => false,
-    }
+    let check = async {
+        loop {
+            match health.check(HealthCheckRequest::default()).await {
+                Err(status) if has_lost_connection(&status) => {
+                    tokio::time::sleep(CHECK_AGAIN_AFTER).await;
+                }
+                Err(status) => return !is_broken(&status),
+                Ok(_) => return true,
+            }
+        }
+    };
+    tokio::time::timeout(PATIENCE, check).await.unwrap_or(false)
 }
 
 fn unsettled() -> Status {
@@ -832,6 +854,12 @@ fn is_broken(status: &Status) -> bool {
             || matches!(status.code(), Code::Unknown | Code::Cancelled))
 }
 
+/// Whether `status` is from a connection that was there and ended, and not from a failure to connect.
+fn has_lost_connection(status: &Status) -> bool {
+    let broke = matches!(status.code(), Code::Unknown | Code::Cancelled);
+    std::error::Error::source(status).is_some() && is_broken(status) && (broke || timed_out(status))
+}
+
 /// Whether the pings of a connection were not answered ([`PING_TIMEOUT`]). Tonic gives such a call the
 /// code of one that never began.
 fn timed_out(status: &Status) -> bool {
@@ -856,6 +884,9 @@ fn none_took_it(partition: u32, last: &Status) -> Status {
 
 #[cfg(test)]
 mod tests {
+    use tonic_health::pb::health_server::{Health, HealthServer};
+    use tonic_health::pb::HealthCheckResponse;
+
     use super::*;
 
     #[test]
@@ -1158,6 +1189,121 @@ mod tests {
         });
         assert_eq!(read.await.unwrap(), "the master");
         assert_eq!(router.layout().hints[0].load(Ordering::Relaxed), 0);
+    }
+
+    /// A pod that fails its first health check after `first_fails`, as if the connection had broken,
+    /// and is well from then on.
+    struct Recovering {
+        first_fails: Duration,
+        checks: Arc<AtomicUsize>,
+    }
+
+    /// How long a [`Recovering`] pod takes to answer a later health check.
+    const CHECK_TAKES: Duration = Duration::from_millis(100);
+
+    #[tonic::async_trait]
+    impl Health for Recovering {
+        type WatchStream = tonic::codegen::BoxStream<HealthCheckResponse>;
+
+        async fn check(
+            &self,
+            _: tonic::Request<HealthCheckRequest>,
+        ) -> Result<tonic::Response<HealthCheckResponse>, Status> {
+            if self.checks.fetch_add(1, Ordering::SeqCst) == 0 {
+                tokio::time::sleep(self.first_fails).await;
+                return Err(Status::unknown("transport error"));
+            }
+            tokio::time::sleep(CHECK_TAKES).await;
+            Ok(tonic::Response::new(HealthCheckResponse::default()))
+        }
+
+        async fn watch(
+            &self,
+            _: tonic::Request<HealthCheckRequest>,
+        ) -> Result<tonic::Response<Self::WatchStream>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+    }
+
+    /// The master `0` was marked as out of reach, so its first health check goes with the read, and both
+    /// fail. That failure may come at once, during the second check, or when the master has the read
+    /// again.
+    #[tokio::test]
+    async fn a_sign_of_life_from_before_the_connection_broke_does_not_count() {
+        for first_fails in [Duration::ZERO, CHECK_TAKES / 2, CHECK_TAKES * 2] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let master = listener.local_addr().unwrap().to_string();
+            let checks = Arc::new(AtomicUsize::new(0));
+            let health = HealthServer::new(Recovering {
+                first_fails,
+                checks: Arc::clone(&checks),
+            });
+            let incoming = tonic::transport::server::TcpIncoming::from(listener);
+            let server = tonic::transport::Server::builder().add_service(health);
+            tokio::spawn(server.serve_with_incoming(incoming));
+
+            let pods = vec![master, "a:1".to_owned()];
+            let router = Router::new(RouterConfig::new(0, vec![pods])).unwrap();
+            router.layout().peers[0][0]
+                .broken
+                .store(true, Ordering::Relaxed);
+            let (route, asked) = (router.route(), AtomicUsize::new(0));
+            let read = router.read(&route, 0, |_, no_master| {
+                let turn = asked.fetch_add(1, Ordering::SeqCst);
+                let checks = Arc::clone(&checks);
+                async move {
+                    assert!(!no_master, "a replica was asked to stand in");
+                    match turn {
+                        0 => {
+                            while checks.load(Ordering::SeqCst) == 0 {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            }
+                            Err(Status::unknown("transport error"))
+                        }
+                        // Its answer takes a way over the network: what broke at the master is known first.
+                        1 => {
+                            tokio::time::sleep(CHECK_TAKES / 5).await;
+                            Err(Status::failed_precondition("a replica"))
+                        }
+                        _ => {
+                            tokio::time::sleep(CHECK_TAKES * 3).await;
+                            Ok("the master")
+                        }
+                    }
+                }
+            });
+            assert_eq!(read.await.unwrap(), "the master");
+            assert_eq!(asked.load(Ordering::SeqCst), 3, "{first_fails:?}");
+        }
+    }
+
+    /// The time for a sign of life is the same, however often the connection breaks meanwhile.
+    #[tokio::test]
+    async fn a_pod_that_closes_every_connection_or_takes_none_is_not_alive() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let taken = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&taken);
+        let pod = tokio::spawn(async move {
+            while let Ok((connection, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                drop(connection);
+            }
+        });
+        let channel = || {
+            let endpoint = Endpoint::from_shared(format!("http://{address}"));
+            endpoint.unwrap().connect_lazy()
+        };
+        let start = Instant::now();
+        assert!(!is_alive(channel()).await);
+        assert!(start.elapsed() < PATIENCE * 2);
+        assert!(taken.load(Ordering::SeqCst) > 1, "it was asked only once");
+
+        pod.abort();
+        assert!(pod.await.unwrap_err().is_cancelled());
+        let start = Instant::now();
+        assert!(!is_alive(channel()).await);
+        assert!(start.elapsed() < PATIENCE, "waited for a pod that is gone");
     }
 
     #[test]
