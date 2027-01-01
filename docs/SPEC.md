@@ -1049,6 +1049,10 @@ themselves, and a pod that dies meanwhile loses nothing.
     the pods of the partition, found none, and says so in its request. Any other pod refuses such a read, and so
     does a pod of an older version, which ignores the remark. The pod that asks takes the first such replica
     that answers, not the one with the newest data.
+  - **A pod that only takes its time may be the master.** If a pod has not answered the read and could not be reached
+    the last time, or its connection broke during the read, the pod that asks first sends it a health check. With an
+    answer within 0.5 s, whatever it says, that pod's answer to the read is waited for (after a broken connection
+    the read is sent to it once more), and no replica is asked in its place. Only without one it counts as not found.
   - **As soon as a master feeds it again it refuses them.** It takes `REPLICA_OK` reads all the while, also while it
     catches up.
   - **It stays ready**, because clients find only ready pods. It is ready until it must replace its data by a full sync
@@ -1061,7 +1065,8 @@ themselves, and a pod that dies meanwhile loses nothing.
   - The slots are checked as for every read. If it is in doubt who has a slot, the read is `UNAVAILABLE`.
 - **Pods notice a silent pod within about 5 s.** While a call is under way on a connection to another pod, they ping it after
   2 s without a message, and close one whose ping has no answer within 3 s. A read then goes to another pod. For
-  a while after that, a read first waits at most 0.5 s for the lost pod before the other pods are asked too. A write
+  a while after that, a read first waits at most 0.5 s for a sign of life from the lost pod before the other pods are
+  asked too. A write
   or another call that must not run twice is not sent again: it fails, and may have been applied.
 - **Clean shutdown:** within the drain time the master also waits until every replica in sync was told that the
   master waits for it until the end of the window of its last renewal. If the time ends first, it releases the

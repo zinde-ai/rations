@@ -17,8 +17,8 @@
 //!   has not caught up answers `UNAVAILABLE` and the next pod is tried.
 //!
 //! A pod that is gone may close no connection. Every connection with a call is checked with pings
-//! (`PING_AFTER`), so the calls to such a pod end after a few seconds, and the reads after that do
-//! not wait for it (`PATIENCE`).
+//! (`PING_AFTER`), so the calls to such a pod end after a few seconds. The reads after that wait for it
+//! only if it gives a sign of life at once (`PATIENCE`).
 //!
 //! A connection that breaks mid-call (`UNKNOWN` or `CANCELLED`) counts as an unreachable pod
 //! for reads and idempotent calls, but not for writes: the master may have applied the write,
@@ -50,6 +50,8 @@ use rations_proto::NOT_STARTED;
 use tokio::sync::Notify;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Status};
+use tonic_health::pb::health_client::HealthClient;
+use tonic_health::pb::HealthCheckRequest;
 
 use crate::gate::Gate;
 use crate::route::Route;
@@ -74,8 +76,8 @@ pub(crate) const MAX_FORWARDED_BYTES: usize = 9 << 20;
 pub(crate) const PING_AFTER: Duration = Duration::from_secs(2);
 pub(crate) const PING_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// How long a read waits for a pod that could not be reached the last time before it asks the others
-/// too.
+/// How long a read waits for a sign of life from a pod that could not be reached, before the others
+/// are asked too.
 const PATIENCE: Duration = Duration::from_millis(500);
 
 /// The partition that owns `key` in the first slot table of `partitions` partitions:
@@ -640,8 +642,10 @@ impl Router {
     /// with `true` for `call`: it then marks its request ([`Route::mark_read`]), and one that has lost
     /// its master itself answers.
     ///
-    /// A pod that could not be reached the last time gets [`PATIENCE`]. After that the others are
-    /// asked beside it, and its answer still counts.
+    /// A pod that gave no answer may still be the master: the connection broke, or it has not
+    /// answered yet and could not be reached the last time. So it is asked for a sign of life
+    /// ([`is_alive`]) first. With one, its answer to the read is waited for, and no replica is asked to
+    /// stand in.
     pub(crate) async fn read<T, F, Fut>(
         &self,
         route: &Route,
@@ -658,46 +662,75 @@ impl Router {
             let answer = call(pods[at].channel.clone(), no_master);
             async move { (at, no_master, answer.await) }
         };
+        let look = |at: usize, after: Duration| {
+            let channel = pods[at].channel.clone();
+            async move {
+                tokio::time::sleep(after).await;
+                (at, is_alive(channel).await)
+            }
+        };
         for round in 0..2 {
             if round > 0 {
                 tokio::time::sleep(self.retry_delay).await;
             }
             let start = hint.load(Ordering::Relaxed);
-            let mut to_ask: VecDeque<(usize, bool)> = (0..pods.len())
-                .map(|step| ((start + step) % pods.len(), false))
+            let mut to_ask: VecDeque<usize> = (0..pods.len())
+                .map(|step| (start + step) % pods.len())
                 .collect();
-            let mut asked = FuturesUnordered::new();
-            // The pod that was asked last, until it has answered or has had its time.
-            let mut awaited: Option<usize> = None;
-            // Those that said that they are not the master, and those that would not stand in for it.
-            let (mut replicas, mut refused) = (Vec::new(), Vec::new());
+            let mut found = vec![Found::Nothing; pods.len()];
+            // Each lost pod is asked only once more, so that the round ends.
+            let mut asked_again = vec![false; pods.len()];
+            let (mut asked, mut looks) = (FuturesUnordered::new(), FuturesUnordered::new());
             loop {
-                if awaited.is_none() {
-                    if to_ask.is_empty() {
-                        // Every pod was asked for a master.
-                        to_ask.extend(replicas.drain(..).map(|at| (at, true)));
-                    }
-                    if let Some((at, no_master)) = to_ask.pop_front() {
-                        awaited = Some(at);
-                        asked.push(ask(at, no_master));
+                if !found.contains(&Found::Awaited) && !found.contains(&Found::Checked) {
+                    if let Some(at) = to_ask.pop_front() {
+                        found[at] = Found::Awaited;
+                        asked.push(ask(at, false));
+                        if pods[at].broken.load(Ordering::Relaxed) {
+                            looks.push(look(at, Duration::ZERO));
+                        }
+                    } else if let Some(at) = found.iter().position(|&f| f == Found::Replica) {
+                        // Every pod was asked for a master, and those without an answer give no sign.
+                        found[at] = Found::Awaited;
+                        asked.push(ask(at, true));
+                    } else if found.contains(&Found::Refused) {
+                        // A silent pod may be back by then, or a replica have noticed that its master
+                        // is gone.
+                        if !found.contains(&Found::Silent) {
+                            break;
+                        }
+                        for (at, found) in found.iter_mut().enumerate() {
+                            match found {
+                                Found::Silent => {
+                                    *found = Found::Awaited;
+                                    looks.push(look(at, PATIENCE));
+                                }
+                                Found::Refused => *found = Found::Replica,
+                                _ => {}
+                            }
+                        }
                     }
                 }
-                let patient = awaited.is_some_and(|at| !pods[at].broken.load(Ordering::Relaxed));
-                let answered = match patient {
-                    true => Ok(asked.next().await),
-                    false => tokio::time::timeout(PATIENCE, asked.next()).await,
-                };
-                let (at, no_master, answer) = match answered {
-                    Ok(Some(answered)) => answered,
-                    Ok(None) => break,
-                    Err(_) => {
-                        awaited = None;
-                        // A replica may have noticed by now that its master is gone.
-                        replicas.append(&mut refused);
+                let (at, no_master, answer) = tokio::select! {
+                    // Before the signs of life: an answer says more.
+                    biased;
+                    Some(answered) = asked.next() => answered,
+                    Some((at, alive)) = looks.next() => {
+                        match (found[at], alive) {
+                            (Found::Awaited, true) => pods[at].broken.store(false, Ordering::Relaxed),
+                            (Found::Awaited, false) => found[at] = Found::Silent,
+                            (Found::Checked, true) => {
+                                found[at] = Found::Nothing;
+                                to_ask.push_back(at);
+                            }
+                            (Found::Checked, false) => found[at] = Found::Nothing,
+                            // It has answered meanwhile.
+                            _ => {}
+                        }
                         continue;
                     }
+                    else => break,
                 };
-                awaited = awaited.filter(|&awaited| awaited != at);
                 if let Some(stale) = answer.as_ref().err().and_then(|s| route.refused(s)) {
                     return Err(stale);
                 }
@@ -712,14 +745,48 @@ impl Router {
                     }
                     Err(status) => last = skipped(status, true)?,
                 }
-                if no_master {
-                    refused.push(at);
+                found[at] = if no_master {
+                    Found::Refused
                 } else if last.code() == Code::FailedPrecondition {
-                    replicas.push(at);
-                }
+                    Found::Replica
+                } else if broken && !asked_again[at] {
+                    asked_again[at] = true;
+                    looks.push(look(at, Duration::ZERO));
+                    Found::Checked
+                } else {
+                    Found::Nothing
+                };
             }
         }
         Err(none_took_it(partition, &last))
+    }
+}
+
+/// What [`Router::read`] knows of a pod in one round.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Found {
+    /// Not asked yet, or of no use in this round.
+    Nothing,
+    /// It has the read, and its answer is waited for.
+    Awaited,
+    /// It has the read, and gave no sign of life.
+    Silent,
+    /// The connection with the read broke, and it is asked for a sign of life.
+    Checked,
+    /// It said that it is not the master.
+    Replica,
+    /// It would not stand in for the master.
+    Refused,
+}
+
+/// Whether the pod answers a health check within [`PATIENCE`], whatever it says.
+async fn is_alive(channel: Channel) -> bool {
+    let mut health = HealthClient::new(channel);
+    let check = health.check(HealthCheckRequest::default());
+    match tokio::time::timeout(PATIENCE, check).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(status)) => !is_broken(&status),
+        Err(_) => false,
     }
 }
 
@@ -757,10 +824,12 @@ fn skipped(status: Status, idempotent: bool) -> Result<Status, Status> {
     }
 }
 
-/// Whether `status` is from the connection to a pod and not from that pod.
+/// Whether `status` is from the connection to a pod and not from that pod. A call whose time is up
+/// says nothing about the connection.
 fn is_broken(status: &Status) -> bool {
-    std::error::Error::source(status).is_some()
-        || matches!(status.code(), Code::Unknown | Code::Cancelled)
+    crate::commands::keys::code_of(status) != Code::DeadlineExceeded
+        && (std::error::Error::source(status).is_some()
+            || matches!(status.code(), Code::Unknown | Code::Cancelled))
 }
 
 /// Whether the pings of a connection were not answered ([`PING_TIMEOUT`]). Tonic gives such a call the
@@ -1033,5 +1102,68 @@ mod tests {
         });
         assert_eq!(read.await.unwrap(), "the master");
         assert_eq!(router.layout().hints[0].load(Ordering::Relaxed), 1);
+    }
+
+    /// The address of a pod that gives signs of life and has no other service.
+    async fn living_pod() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (_, health) = tonic_health::server::health_reporter();
+        let incoming = tonic::transport::server::TcpIncoming::from(listener);
+        let server = tonic::transport::Server::builder().add_service(health);
+        tokio::spawn(server.serve_with_incoming(incoming));
+        address
+    }
+
+    /// The replica `1` would stand in at once. The master could not be reached by the last read.
+    #[tokio::test]
+    async fn a_master_that_is_back_answers_a_read_however_long_it_takes() {
+        let pods = vec![living_pod().await, "a:1".to_owned()];
+        let router = Router::new(RouterConfig::new(0, vec![pods])).unwrap();
+        router.layout().peers[0][0]
+            .broken
+            .store(true, Ordering::Relaxed);
+        let (route, asked) = (router.route(), AtomicUsize::new(0));
+        let read = router.read(&route, 0, |_, no_master| {
+            let first = asked.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                assert!(!no_master, "a replica was asked to stand in");
+                if !first {
+                    return Err(Status::failed_precondition("a replica"));
+                }
+                tokio::time::sleep(PATIENCE * 2).await;
+                Ok("the master")
+            }
+        });
+        assert_eq!(read.await.unwrap(), "the master");
+        assert!(!router.layout().peers[0][0].broken.load(Ordering::Relaxed));
+    }
+
+    /// Only the connection was lost, so the master `0` gets the read again.
+    #[tokio::test]
+    async fn a_master_whose_connection_broke_is_asked_again_before_a_replica_stands_in() {
+        let pods = vec![living_pod().await, "a:1".to_owned()];
+        let router = Router::new(RouterConfig::new(0, vec![pods])).unwrap();
+        let (route, asked) = (router.route(), AtomicUsize::new(0));
+        let read = router.read(&route, 0, |_, no_master| {
+            let turn = asked.fetch_add(1, Ordering::SeqCst);
+            async move {
+                assert!(!no_master, "a replica was asked to stand in");
+                match turn {
+                    0 => Err(Status::unknown("transport error")),
+                    1 => Err(Status::failed_precondition("a replica")),
+                    _ => Ok("the master"),
+                }
+            }
+        });
+        assert_eq!(read.await.unwrap(), "the master");
+        assert_eq!(router.layout().hints[0].load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_call_whose_time_is_up_does_not_make_a_pod_unreachable() {
+        assert!(!is_broken(&Status::cancelled("Timeout expired")));
+        assert!(!is_broken(&Status::unavailable("a replica")));
+        assert!(is_broken(&Status::unknown("transport error")));
     }
 }

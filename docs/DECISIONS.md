@@ -139,6 +139,11 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
 - **Decided (picked by Claude, 2027-01-01):** a pod looks for the master first and asks a replica only when it
   found none, and the replica must itself have lost its master. Asking the nearest pod would be faster for some
   reads, but then an app could miss its own write while all is well.
+- **Decided (picked by Claude, 2027-01-01):** before a replica is asked, every pod that gave no answer to the
+  read gets a health check, and 0.5 s to answer it. A master that was out of reach for a moment and is now busy
+  with the read would otherwise be passed over, and its replica may not have the newest confirmed write. The read
+  itself cannot show this, because it may take long for good reasons. Any answer counts as a sign of life: a pod that
+  does not lead refuses the read by itself.
 - **Decided (picked by Claude, 2027-01-01):** the pod that asks says in its request that it found no master, and
   only then a replica answers a `MASTER` read. A replica alone cannot know whether another pod still reaches the
   master. A pod of an older version ignores the remark and refuses, so an upgrade needs no order.
@@ -157,8 +162,8 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   meanwhile.
 - **Decided (picked by Claude, 2027-01-01):** pods ping the connections to each other after 2 s of quiet and
   wait 3 s for the answer. Without it a read waited for a pod whose node is gone until the client's deadline.
-  Shorter times would cut off a pod that is only busy. A pod lost that way holds up later reads for at most 0.5
-  s. A write to it fails and is not sent again, because it may have been applied.
+  Shorter times would cut off a pod that is only busy. A pod lost that way holds up later reads for at most
+  0.5 s. A write to it fails and is not sent again, because it may have been applied.
 - **Decided (picked by Claude, 2027-01-01):** both clients keep their rule of up to four tries within one
   deadline. The tests show that one retry is enough when a pod dies, and the others help when several pods
   restart together. gRPC for Go does not try a call again once its answer has begun, so the Go client does that
