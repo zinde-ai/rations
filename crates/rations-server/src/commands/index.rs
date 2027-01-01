@@ -32,6 +32,7 @@ use super::reply::Reply;
 use super::search::not_supported;
 use super::Access;
 use crate::gate::Touches;
+use crate::query_limit::QueryLimit;
 use crate::reserved::HASHES;
 use crate::route::{every_partition, one_table, Route};
 use crate::router::Target;
@@ -415,6 +416,7 @@ async fn on_partition(
     let forward = |channel, no_master| {
         let mut forward = Request::new(message.clone());
         route.mark_read(&mut forward, no_master);
+        QueryLimit::current().mark(&mut forward);
         async move {
             crate::pb::internal_client::InternalClient::new(channel)
                 .max_decoding_message_size(crate::router::MAX_INTERNAL_MESSAGE_BYTES)

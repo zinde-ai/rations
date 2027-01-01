@@ -250,7 +250,6 @@ const MESSAGES: &[(&str, &str)] = &[
 ];
 
 const ONE_SCORER: &str = "there is only one scorer";
-const NO_TIMEOUT: &str = "the server accepts it and does not enforce it";
 const ONE_LANGUAGE: &str = "english is the only language";
 
 // You added a field to one of these messages and a test here fails? Give the option a control on
@@ -313,7 +312,7 @@ const OPTIONS: &[(&str, Place)] = &[
     ("SearchRequest.summarize", Body("summarize")),
     ("SearchRequest.highlight", Body("highlight")),
     ("SearchRequest.language", Excluded(ONE_LANGUAGE)),
-    ("SearchRequest.timeout_ms", Excluded(NO_TIMEOUT)),
+    ("SearchRequest.timeout_ms", Body("timeout_ms")),
     ("SearchRequest.with_page_token", Body("with_page_token")),
     ("SearchRequest.after", Body("after")),
     ("SearchRequest.field_filters", Body("field_filters")),
@@ -327,7 +326,7 @@ const OPTIONS: &[(&str, Place)] = &[
     ("AggregateRequest.dialect", Body("dialect")),
     ("AggregateRequest.verbatim", Body("verbatim")),
     ("AggregateRequest.add_scores", Body("add_scores")),
-    ("AggregateRequest.timeout_ms", Excluded(NO_TIMEOUT)),
+    ("AggregateRequest.timeout_ms", Body("timeout_ms")),
     ("AggregateRequest.in_fields", Body("in_fields")),
     ("AggregateRequest.key_prefix", Body("key_prefix")),
     // Its fields are names of the body itself, the steps among them.

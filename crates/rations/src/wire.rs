@@ -7,11 +7,16 @@
 //! In every function that takes a whole operation, `args` starts with the operation's name.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use crate::aggregate::documents::Plan;
-use crate::aggregate::{self, Aggregation};
+use crate::aggregate::cursors::{Batch, Cursors, Made};
+use crate::aggregate::documents::{self, Doc, Plan};
+use crate::aggregate::{self, Aggregation, Outcome};
 use crate::analyzer::AnalyzerDef;
+pub use crate::deadline::Deadline;
 use crate::index::{self, Attribute, IndexDef};
+use crate::query::parts::QueryParts;
+use crate::query::{Query, QueryResult};
 use crate::score::ScoreStats;
 use crate::search::{self, Search};
 use crate::suggest::{self, GetOptions};
@@ -188,4 +193,55 @@ pub fn choose_for_aggregation<'a>(
 /// The error for a key prefix that is not the one prefix of any index.
 pub fn no_index_over(prefix: &str) -> Error {
     registry::no_index_over(prefix)
+}
+
+/// Has every step of `query` end at `deadline`, with [`Error::QueryTimeout`]: its statistics, its
+/// parts and their merge. The option of its words is not read for that.
+///
+/// ```
+/// use std::time::{Duration, Instant};
+///
+/// use rations::query::{parts::QueryParts, Query};
+/// use rations::wire::{limit, Deadline};
+///
+/// let mut query = Query::new();
+/// limit(&mut query, Deadline::after(Instant::now(), Duration::ZERO));
+/// let late = QueryParts::merge([], &query);
+/// assert!(matches!(late, Err(rations::Error::QueryTimeout(0))));
+/// ```
+pub fn limit(query: &mut Query, deadline: Deadline) {
+    query.deadline = deadline;
+}
+
+/// [`QueryParts::encode`] that ends at `deadline`.
+pub fn encode_parts(parts: &QueryParts, deadline: Deadline) -> Result<Vec<u8>> {
+    parts.encode_until(deadline)
+}
+
+/// [`QueryParts::decode`] that ends at `deadline`.
+pub fn decode_parts(bytes: &[u8], deadline: Deadline) -> Result<QueryParts> {
+    QueryParts::decode_until(bytes, deadline)
+}
+
+/// What the steps of `aggregation` after its first `group_by` make of the merged groups `result`,
+/// under the [`limit`] of its query.
+pub fn outcome_of(result: &QueryResult, aggregation: &Aggregation) -> Result<Outcome> {
+    aggregate::outcome_of(result, aggregation)
+}
+
+/// [`documents::stage`] that ends at `deadline`.
+pub fn stage(plan: &Plan, docs: &[Doc], matched: u64, deadline: Deadline) -> Result<Outcome> {
+    documents::stage_until(plan, docs, matched, deadline)
+}
+
+/// [`Cursors::start`] that ends at `deadline`. If it fails, the place of the cursor may still be taken.
+pub fn start_cursor(
+    cursors: &Cursors,
+    id: i64,
+    outcome: Outcome,
+    (count, max_idle): (usize, Duration),
+    made_of: Made<'_>,
+    deadline: Deadline,
+) -> Result<(i64, Batch)> {
+    cursors.start_until(id, outcome, count, max_idle, made_of, deadline)
 }

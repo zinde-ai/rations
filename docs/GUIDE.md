@@ -427,8 +427,8 @@ the key, score, sort key and fields of each document.
 
 The Rust and embedded Go libraries enforce the query time limit, including time spent waiting for
 shards. Zero or an omitted limit allows the query to run to completion. When the limit expires,
-the library returns an error with the requested milliseconds and no partial result. The current
-gRPC server validates this option only.
+the library returns an error with the requested milliseconds and no partial result. The server
+enforces the limit too, on every partition ([Rations clients](CLIENTS.md), "Timeouts").
 
 ```rust
 use rations::db::Config;

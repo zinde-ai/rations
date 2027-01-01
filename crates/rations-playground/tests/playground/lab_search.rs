@@ -461,7 +461,7 @@ async fn a_request_that_is_wrong_by_itself_is_a_400_with_json() {
         json!({"index": "", "query": "*"}),
         json!({"index": "docs"}),
         json!({"index": "docs", "query": "*", "scorer": "tfidf"}),
-        json!({"index": "docs", "query": "*", "timeout_ms": 5}),
+        json!({"index": "docs", "query": "*", "timeout_ms": "5"}),
         json!({"index": "docs", "query": "*", "limt": 5}),
         json!({"index": "docs", "query": "*", "sort_by": {"field": "price", "order": "up"}}),
         json!({"index": "docs", "query": "*", "sort_by": {"feild": "price"}}),

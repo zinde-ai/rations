@@ -40,6 +40,7 @@ mod lab_suggest;
 mod lab_suggest_edge;
 mod lab_synonyms;
 mod lab_text_queries;
+mod lab_time_limit;
 mod lab_ttl;
 mod lab_warnings;
 mod playground_docs;

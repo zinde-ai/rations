@@ -79,8 +79,8 @@ Rust returns `Error::QueryTimeout(ms)`. Embedded Go callers can use
 `errors.Is(err, rations.ErrQueryTimeout)` and the error message includes the requested milliseconds.
 The C API reports this error with status 2.
 Both Go packages send a positive duration under one millisecond as one millisecond, truncate
-larger durations to whole milliseconds, and omit nonpositive durations. The current gRPC
-server validates the setting only. The client call deadline governs how long the client waits.
+larger durations to whole milliseconds, and omit nonpositive durations. Over gRPC the limit holds on every
+partition, and the deadline of the client's call is a limit too (section 8.2, "Time limit of a query").
 
 A search (`search`) is a query string plus typed options: `SearchOptions` in the libraries and the
 clients, the fields of `SearchRequest` over gRPC. This file uses the Rust names. Go writes most of
@@ -511,7 +511,7 @@ them in CamelCase (`sort_by` is `SortBy`), and `docs/FEATURES.md` gives the name
   `timeout_ms` (`Timeout` in both Go packages). The library time limit from Search also covers
   grouped and document aggregations by index and by key prefix, including cursor opening.
   Expiry returns the same error with no rows and leaves no new cursor. Reads of an opened cursor
-  have no query time limit. The current gRPC server validates the option only.
+  have no query time limit. Over gRPC the same holds (section 8.2, "Time limit of a query").
   `summarize` and `highlight` are search options, and an
   aggregation refuses them with an invalid-argument error that points to `search`;
 - reducers `COUNT`, `COUNT_DISTINCT`, `COUNT_DISTINCTISH`, `SUM`, `AVG`, `MIN`, `MAX`, `STDDEV`,
@@ -847,15 +847,35 @@ themselves, and a pod that dies meanwhile loses nothing.
   count, on the pod that the client asked, from their headers until the reply was handed over to the
   connection but for its last pieces, or the client gave up. A client that stops reading a large reply keeps its place.
   Work that a call has begun on that pod off the threads that serve calls (a search of a text, an aggregation, a key
-  listing, a read, a write) runs to its end when the client gives up or its deadline passes, and the call counts until
+  listing, a read, a write) runs to its end when the client gives up or its deadline passes, except that a query ends at its
+  time limit (next point). The call counts until
   then, so a client that gives up slow calls may be refused until they end. A write of several steps (rounds or
   partitions of `HashSetMany`, a delete of many keys, an index or collection change on every partition) runs to its
   last step too, unless a step fails or the pod stops; of a `WriteBatch` stream the messages that the pod has begun do, and no further one is read. A
   write with `NONE` acks counts only until it is queued; that queue has its own bound, and a full one holds the caller.
-  What a pod does for a call that another one passes on is not counted there, and runs to its end also after the asked
-  pod gave the call up and freed its place: the limit does not bound that work. What
+  What a pod does for a call that another one passes on is not counted there, and runs to its end, or for a query to its
+  time limit, also after the asked pod gave the call up and freed its place: the limit does not bound that work. What
   another pod passes on, replication, health and `Admin` are neither counted nor refused, so a call that was let in does
   not fail half way and an operator can look at a busy pod. The clients do not try a refused call again.
+- **Time limit of a query.** `Search`, `Aggregate` and the opening of a cursor, by index and by key prefix, stop on every
+  partition once `timeout_ms` or the deadline of the client's call has passed, whichever is first. The call fails with
+  `DEADLINE_EXCEEDED`, without a row and without an open cursor.
+  - The time counts from when the pod got the call, with the wait for a thread, for an index change and for other
+    partitions, and with merging. Every step of the call has this one limit. Work that still waits when it passes never begins.
+  - `timeout_ms` of 0, or none, leaves only the client's deadline. A value above 9223372036854775807 is
+    `INVALID_ARGUMENT`.
+  - The server ends its work a tenth of the time before the client's deadline, at most 20 ms, so that its error still
+    arrives. `timeout_ms` is not shortened. When both pass at the same moment, the error names `timeout_ms`.
+  - The text says which limit passed, and so does the metadata key `rations-time-limit`: `timeout_ms` or `client_deadline`.
+    Other `DEADLINE_EXCEEDED` errors, such as that of a silent pod, do not have the key.
+  - The pod that was asked sends the others the time that is left, worked out just before each send, as the metadata
+    `x-rations-time-left` in microseconds. They take a limit from nothing else. The asked pod also stops waiting by itself.
+  - A partition that ends at the limit is not unreachable: the call is not `UNAVAILABLE`, no other pod is asked, and the
+    pod is not passed over for the next query.
+  - Work stops at the checks of section 3, so it can go on for a moment after the error.
+  - A pod of an earlier version ignores the time left and runs its part to the end, while the asked pod answers at the
+    limit. A query that an earlier pod passes on has no limit on its partitions.
+  - Writes, hash calls, `ListKeys`, suggestions, index changes, `Data.Query` and `Data.Count`, and reads of an open cursor have no such limit.
 - **Size of a reply.** A search (`Search`, `Data.Query`) or a key listing (`ListKeys`) whose reply is larger than
   `--max-reply-bytes` (64 MiB; 0: no limit) fails with `RESOURCE_EXHAUSTED`; it is never cut short. A row counts by
   the bytes it takes between pods (key, field names and values, sort values, explanation), a listed key by its bytes.

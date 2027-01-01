@@ -148,6 +148,8 @@ function labSearchBody() {
   if (offset.problem) return { problem: offset.problem, focus: "lab-search-offset" };
   const slop = labSearchWhole("lab-search-slop", "The slop", LAB_SEARCH_MAX_SLOP);
   if (slop.problem) return { problem: slop.problem, focus: "lab-search-slop" };
+  const timeout = labSearchWhole("lab-search-timeout", "The time limit", Number.MAX_SAFE_INTEGER);
+  if (timeout.problem) return { problem: timeout.problem, focus: "lab-search-timeout" };
   if (limit.value !== undefined) body.limit = limit.value;
   if (offset.value) body.offset = offset.value;
   if (byToken) body.with_page_token = true;
@@ -170,6 +172,7 @@ function labSearchBody() {
   if (keys.length) body.in_keys = keys;
   if (slop.value !== undefined) body.slop = slop.value;
   if ($("lab-search-in-order").checked) body.in_order = true;
+  if (timeout.value !== undefined) body.timeout_ms = timeout.value;
   for (const extra of labSearchExtras) {
     const bad = extra.apply ? extra.apply(body) : null;
     if (bad && bad.problem) return bad;
@@ -182,7 +185,7 @@ function labSearchShowProblem(text, focus) {
   const box = $("lab-search-problem");
   box.textContent = text || "";
   box.hidden = !text;
-  const ids = ["lab-search-limit", "lab-search-offset", "lab-search-slop", ...labSearchExtras.flatMap((extra) => extra.numeric || [])];
+  const ids = ["lab-search-limit", "lab-search-offset", "lab-search-slop", "lab-search-timeout", ...labSearchExtras.flatMap((extra) => extra.numeric || [])];
   for (const id of ids) $(id).setAttribute("aria-invalid", String(id === focus));
   if (!text || !focus) return;
   const group = $(focus).closest("details");
@@ -658,6 +661,10 @@ function labSearchInit(container) {
         labSearchToggle("lab-search-explain", "Explain scores", "Say how each score was made"),
         labSearchToggle("lab-search-sort-keys", "Sort values", "Give each document the value it was sorted by")),
       el("span", { class: "hint sl-note" }, "Sort values shows what each document was sorted by; choose a sort field first.")),
+    el("section", { class: "sl-opt" },
+      el("h4", {}, "Time limit"),
+      el("label", {}, "Milliseconds", el("input", { type: "number", id: "lab-search-timeout", placeholder: "none", min: "0", step: "1", inputmode: "numeric" })),
+      el("span", { class: "hint sl-note" }, "The server stops a search that takes longer and answers with an error. Blank means no limit.")),
     labSearchGroup("Fields to return", "lab-search-sum-returns",
       el("fieldset", { class: "sl-fieldset", id: "lab-search-returns" },
         el("legend", { class: "hint" }, "Tick the fields to get back. None ticked returns every field. A name after a tick shows the field under that name."),

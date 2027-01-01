@@ -35,6 +35,23 @@ func IsInvalidArgument(err error) bool { return hasCode(err, codes.InvalidArgume
 // partition is failing over.
 func IsUnavailable(err error) bool { return hasCode(err, codes.Unavailable) }
 
+// IsQueryTimeout says the server ended the search or the aggregation because its Timeout passed. It is
+// false for every other DEADLINE_EXCEEDED: the time of the call passed (WithTimeout, or the deadline of its
+// context), or a pod did not answer in time.
+func IsQueryTimeout(err error) bool {
+	var timeout *queryTimeoutError
+	return errors.As(err, &timeout)
+}
+
+// queryTimeoutError is the server's error for a passed Timeout of a query, with its status.
+type queryTimeoutError struct{ err error }
+
+func (e *queryTimeoutError) Error() string { return e.err.Error() }
+func (e *queryTimeoutError) Unwrap() error { return e.err }
+
+// GRPCStatus keeps the code and the text of the server.
+func (e *queryTimeoutError) GRPCStatus() *status.Status { return status.Convert(e.err) }
+
 // invalidError is a request the client refused before sending it: INVALID_ARGUMENT.
 type invalidError struct{ err error }
 

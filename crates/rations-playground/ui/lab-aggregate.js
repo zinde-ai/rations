@@ -632,7 +632,11 @@ function labAggBody() {
   const pipeline = { ...labTarget(), query: $("lab-agg-query").value, steps, ...options };
   if (labAgg.inFields.size) pipeline.in_fields = [...labAgg.inFields];
   if ($("lab-agg-scores").checked) pipeline.add_scores = true;
-  return labCur.on ? labCurBody(pipeline) : { body: { ...pipeline, trace: true, row_limit: LAB_AGG_ROW_LIMIT } };
+  if (labCur.on) return labCurBody(pipeline);
+  const timeout = labAggWhole($("lab-agg-timeout"), "The time limit");
+  if (timeout.problem) return timeout;
+  if (timeout.value !== undefined) pipeline.timeout_ms = timeout.value;
+  return { body: { ...pipeline, trace: true, row_limit: LAB_AGG_ROW_LIMIT } };
 }
 
 /** A message for screen readers and, below the run button, for everyone. */
@@ -696,6 +700,9 @@ function labAggSync() {
   const set = labAgg.options.words();
   if (labAgg.inFields.size) set.push(`${labAgg.inFields.size} text field${labAgg.inFields.size === 1 ? "" : "s"}`);
   if ($("lab-agg-scores").checked) set.push("scores");
+  // A cursor has no time limit on this page.
+  $("lab-agg-timeout-option").hidden = labCur.on;
+  if (!labCur.on && $("lab-agg-timeout").value.trim() !== "") set.push(`limit ${$("lab-agg-timeout").value.trim()} ms`);
   $("lab-agg-sum-options").textContent = set.join(", ") || "default";
   const built = labAggBody();
   const text = built.body ? JSON.stringify(built.body, null, 2) : "";
@@ -1102,7 +1109,10 @@ function labAggInit(container) {
       el("div", { class: "sl-toggles", id: "lab-agg-in-fields" }),
       el("p", { class: "hint sl-note" }, "None ticked looks in every text field.")),
     el("div", {}, el("div", { class: "sl-toggles" }, el("label", { class: "sl-toggle" }, el("input", { type: "checkbox", id: "lab-agg-scores" }), "Scores")),
-      el("p", { class: "hint sl-note" }, "Starts every row with the score of its document, as __score.")));
+      el("p", { class: "hint sl-note" }, "Starts every row with the score of its document, as __score.")),
+    el("div", { id: "lab-agg-timeout-option" },
+      el("label", {}, "Time limit, ms", el("input", { type: "number", id: "lab-agg-timeout", placeholder: "none", min: "0", step: "1", inputmode: "numeric" })),
+      el("p", { class: "hint sl-note" }, "The server stops a pipeline that takes longer and answers with an error. The page runs the pipeline up to each step in turn, and each run has this time. Blank means no limit.")));
   const top = el("section", { class: "card sl-query-card" },
     el("label", { class: "sl-q-label", for: "lab-agg-query" }, "Documents to start from (query)"),
     el("div", { class: "sl-ag-top" }, query, el("button", { type: "submit", class: "btn primary big", id: "lab-agg-go" }, "Run pipeline")),

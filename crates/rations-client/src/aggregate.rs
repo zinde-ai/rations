@@ -190,7 +190,9 @@ impl AggregateOptions {
         self
     }
 
-    /// A time limit in milliseconds: accepted by the server and not enforced.
+    /// The longest the server works on the aggregation, in milliseconds, waiting included; 0 is no limit. When
+    /// it passes, the call fails without rows or a cursor and is not tried again:
+    /// [`Error::is_query_timeout`](crate::Error::is_query_timeout). Reading an open cursor has no such limit.
     #[must_use]
     pub fn timeout_ms(mut self, ms: u64) -> AggregateOptions {
         self.request.timeout_ms = Some(ms);

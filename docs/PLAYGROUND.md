@@ -282,6 +282,7 @@ higher. The options:
   each document was sorted by.
 - **Fields to return, Where to look, Word matching:** the fields and the names they get, the text fields and keys to
   look in, slop and word order.
+- **Time limit:** the milliseconds the server may take. Past it the page shows the server's error. Blank means no limit.
 - **Names of fields:** the lists to sort by, look in, mark and summarize offer the indexed fields under their query
   names (`alias`), as do the steps of the Aggregate page. **Fields to return** lists every field under the name of its
   hash field, also one that is not indexed.
@@ -353,7 +354,8 @@ stay.
 
 A query, then a pipeline of up to 12 steps that run from top to bottom: load, apply, filter, group, sort and
 limit. The examples are made of fields of the chosen index. **Query options** has exact words, the dialect and the
-values of `$name`s as on the Search page, the text fields to look in, and the score of each document as `__score`.
+values of `$name`s as on the Search page, the text fields to look in, the score of each document as `__score`, and a time limit in milliseconds.
+The page runs the pipeline up to each step in turn, and each run has that time. Cursor mode has no time limit.
 **Read the answer as** has two modes:
 
 - **All rows:** every step shows the rows it produced: 10 at first, more on request. The route returns 100

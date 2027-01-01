@@ -475,7 +475,6 @@ impl SearchOptions {
 
     /// A time limit in milliseconds, including time spent waiting for shards. Zero is unlimited.
     /// If it expires, the library returns [Error::QueryTimeout] with no partial result.
-    /// The current gRPC server validates this option only.
     #[must_use]
     pub fn timeout_ms(mut self, ms: u64) -> SearchOptions {
         self.timeout_ms = Some(ms);
@@ -786,7 +785,6 @@ impl AggregateOptions {
     /// A time limit in milliseconds, including time spent waiting for shards. Zero is unlimited.
     /// If it expires, the library returns [Error::QueryTimeout] without rows or a new cursor.
     /// Reads of an opened cursor have no query time limit.
-    /// The current gRPC server validates this option only.
     #[must_use]
     pub fn timeout_ms(mut self, ms: u64) -> AggregateOptions {
         self.timeout_ms = Some(ms);

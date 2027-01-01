@@ -4,6 +4,8 @@
 //! pair list, a double) that `keys::to_client` flattens for the typed calls and
 //! `keys::to_proto` keeps between pods.
 
+use crate::query_limit::TIME_UP;
+
 /// A command's reply.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reply {
@@ -37,11 +39,13 @@ pub enum Reply {
 }
 
 /// A library error as a reply: the messages the parsers of `rations::wire` word as
-/// RediSearch does go out as they are, the others with the `ERR` prefix.
+/// RediSearch does go out as they are, that of a passed time limit as the kind it is, and the others with
+/// the `ERR` prefix.
 impl From<rations::Error> for Reply {
     fn from(error: rations::Error) -> Reply {
         match error {
             rations::Error::Syntax(message) => Reply::error(message),
+            rations::Error::QueryTimeout(_) => Reply::error(format!("TIMEOUT {TIME_UP}")),
             other => Reply::err(other.to_string()),
         }
     }

@@ -356,7 +356,9 @@ impl SearchOptions {
         self
     }
 
-    /// A time limit in milliseconds: accepted by the server and not enforced.
+    /// The longest the server works on the search, in milliseconds, waiting included; 0 is no limit. When it
+    /// passes, the call fails without a result and is not tried again:
+    /// [`Error::is_query_timeout`](crate::Error::is_query_timeout).
     #[must_use]
     pub fn timeout_ms(mut self, ms: u64) -> SearchOptions {
         self.request.timeout_ms = Some(ms);

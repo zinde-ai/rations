@@ -7,6 +7,7 @@
 //! ```json
 //! {"index": "docs", "query": "*", "add_scores": false, "trace": false, "row_limit": 100,
 //!  "in_fields": ["title"], "params": {"low": "10"}, "dialect": 2, "verbatim": false,
+//!  "timeout_ms": 500,
 //!  "steps": [
 //!    {"load": {"fields": [{"name": "price", "alias": "p"}], "all": false}},
 //!    {"apply": {"expression": "@price * 2", "alias": "double"}},
@@ -21,7 +22,9 @@
 //! - A step is an object with exactly one of `load`, `apply`, `filter`, `group_by`, `sort_by` and
 //!   `limit`; a step with none or several of them is a 400, and so are more than [`MAX_STEPS`]
 //!   steps. The steps run in the order given. Names that are not shown above are refused in the
-//!   body and in every step, `timeout_ms` (not enforced) too.
+//!   body and in every step.
+//! - `timeout_ms` is the time the server gives the query (absent or 0: no limit). Past it the answer is a 504
+//!   with the server's text. With `trace` each call to the server has this time.
 //! - `load` takes `fields` (`{"name", "alias"}` each, `alias` optional) and `all` (every field).
 //!   `apply` takes `expression` and `alias` (empty or absent: none). `filter` is the expression
 //!   itself, a string. `group_by` takes field names (with or without `@`) and `reducers`
@@ -201,6 +204,8 @@ pub struct AggregateBody {
     pub dialect: Option<u32>,
     /// Look for the words as typed, without their other forms.
     pub verbatim: bool,
+    /// How long the query may take, in milliseconds; 0: no limit.
+    pub timeout_ms: Option<u64>,
     /// Give the rows after every step (see the module docs).
     pub trace: bool,
     /// How many rows are returned, at most [`MAX_ROW_LIMIT`].
@@ -319,7 +324,7 @@ pub(super) fn to_request(body: AggregateBody) -> LabResult<pb::AggregateRequest>
         params: to_params(body.params),
         dialect: body.dialect,
         verbatim: body.verbatim,
-        ..Default::default()
+        timeout_ms: body.timeout_ms,
     })
 }
 
@@ -538,7 +543,7 @@ mod tests {
 
     #[test]
     fn unknown_names_are_refused_in_the_body_and_in_every_step() {
-        for name in ["param", "scorer", "language", "timeout_ms"] {
+        for name in ["param", "scorer", "language"] {
             let json = format!(r#"{{"index": "i", "query": "*", "{name}": 1}}"#);
             assert!(message(body(&json).unwrap_err()).contains(name));
         }

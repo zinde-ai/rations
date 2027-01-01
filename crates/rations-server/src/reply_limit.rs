@@ -26,6 +26,7 @@ pub(crate) fn search_message(error: &Error) -> String {
 pub(crate) fn search_error(error: Error) -> Reply {
     match error {
         Error::ReplyTooLarge(_) => Reply::error(format!("{FULL}{}", search_message(&error))),
+        Error::QueryTimeout(_) => Reply::from(error),
         _ => Reply::err(error.to_string()),
     }
 }

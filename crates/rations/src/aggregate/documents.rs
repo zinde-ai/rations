@@ -360,7 +360,12 @@ pub fn stage(plan: &Plan, docs: &[Doc], matched: u64) -> Result<Outcome> {
     stage_until(plan, docs, matched, Deadline::default())
 }
 
-fn stage_until(plan: &Plan, docs: &[Doc], matched: u64, deadline: Deadline) -> Result<Outcome> {
+pub(crate) fn stage_until(
+    plan: &Plan,
+    docs: &[Doc],
+    matched: u64,
+    deadline: Deadline,
+) -> Result<Outcome> {
     deadline.check()?;
     // Where a row an expression could not read ended the rows (its document), and why.
     let mut stopped: Option<(usize, String)> = None;

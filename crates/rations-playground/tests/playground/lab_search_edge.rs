@@ -1756,7 +1756,7 @@ async fn wrong_body_shapes_are_400s_with_json() {
         r#"{"index": "docs", "query": "*", "filter": []}"#,
         r#"{"index": "docs", "query": "*", "param": {}}"#,
         r#"{"index": "docs", "query": "*", "scorer": "BM25STD"}"#,
-        r#"{"index": "docs", "query": "*", "timeout_ms": 5}"#,
+        r#"{"index": "docs", "query": "*", "timeout_ms": "5"}"#,
         r#"{"index": "docs", "query": "*", "language": "english"}"#,
         r#"{"index": "docs", "query": "*""#,
         r#"{"index": "docs", "query": "*"}}"#,

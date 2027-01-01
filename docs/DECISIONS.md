@@ -612,7 +612,7 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
     letters are not folded. Who wants it gives a custom analyzer the filter `fold_accents`.
   - `unicode-normalization` splits a letter from its marks. It is widely used and maintained (unicode-rs), and already in
     the build through the Japanese and Korean analyzers. A table of our own would miss letters.
-- **Decided (picked by Claude, 2026-12-28), the time limit of a query** (still to build):
+- **Decided (picked by Claude, 2026-12-28), the time limit of a query:**
   - A query that passes its limit fails; it never gives the part it has. Reason: Rations gives no answer that is
     silently different, and a partial total or group looks like a whole one.
   - `timeout_ms` of 0, or none, is no limit in the libraries. On the server the deadline of the client's call is a limit too,
@@ -634,8 +634,42 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   query options. Long loops check a monotonic clock about every 4,096 iterations and at phase
   boundaries to balance cancellation latency with query throughput. The validation range stays
   the same.
-- **Decided (picked by Claude, 2026-12-31):** The server's shared query parsers validate the
-  time limit only. Server enforcement, forwarding and gRPC errors require changes across pods.
+- **Decided (picked by Claude, 2027-01-01):** the server keeps the time limit of a query on every partition.
+  - The limit is fixed once, when the pod gets the call, before it reads the query or waits. A second try with a newer slot
+    table and a new pick of the index for a key prefix use the same one. With a clock for each step the times would add up.
+  - The client's deadline is read with the margin that writes have: a tenth of the time, at most 20 ms. Else the connection
+    ends the call before the error arrives. `timeout_ms` has no margin, because nothing cuts the call off then.
+  - The time left travels as gRPC metadata, worked out just before each send. The clocks of pods differ, so a point in time
+    would not do. Earlier versions ignore unknown metadata, and the words and the format of replies stay as they are.
+  - A partition takes its limit only from that metadata, never from the words of the query. An earlier pod sends the
+    limit in them too, and does not expect this error.
+  - The asked pod also stops waiting by itself, because a partition may run an earlier version or not answer. It does not
+    count that pod as broken: a slow query says nothing about the pod.
+  - The error has a metadata key beside its text, as `rations-not-started` does. `is_query_timeout()` in Rust and
+    `IsQueryTimeout(err)` in Go read it. They are true only for `timeout_ms`, because an app treats its own limit for a query
+    differently from a call that ran out of time.
+  - When both limits pass at the same moment the error names `timeout_ms`, because the caller chose it for this query. The
+    moments are compared with the margin of the client's deadline taken off.
+  - Each try after an `UNAVAILABLE` has the full `timeout_ms` again. The server cannot know of earlier tries, and the
+    client's deadline covers them all.
+  - The server uses the deadline checks of the engine through the hidden `rations::wire`, also for score statistics, merging
+    and the steps after it. The library needs no new public API for that.
+  - Only these queries stop waiting for a thread or an index change at their limit. Writes keep their rules, whole or not
+    at all.
+  - A limit above one year counts as one year, because the clock cannot hold every value that is allowed.
+- **Decided (picked by Claude, 2027-01-01):** the cost of this to queries without a limit is accepted as within the 3% target.
+  The queries of `make bench-grpc`, with 8 clients, use this much processor time per call without and with the
+  change (median of 12 paired runs; the last column is the median of the differences within a pair). Time on the clock was no
+  measure: other programs kept the machine busy, and even the writes, which did not change, swung by more than 30%.
+
+  | Query | 1 partition | | 3 partitions | |
+  |---|---|---|---|---|
+  | Search by tag | 1362 → 1342 µs | 0.0% | 4059 → 4139 µs | +2.1% |
+  | Search by word | 1550 → 1555 µs | +0.2% | 4422 → 4495 µs | +1.4% |
+  | Search by range, sorted | 1130 → 1131 µs | +0.9% | 2135 → 2159 µs | +1.0% |
+  | Aggregation with count and sum | 1375 → 1377 µs | −0.1% | 2615 → 2612 µs | −0.1% |
+  | Aggregation with average and filter | 1375 → 1386 µs | +0.4% | 2718 → 2728 µs | −0.2% |
+  | The same with count and sum, by cursor | 1531 → 1526 µs | +0.3% | 2804 → 2850 µs | +0.5% |
 - **Decided (picked by Claude, 2026-12-31):** Option-acceptance tests use generous limits and
   retain exact result checks. Expired deadlines prove loop checks deterministically. A release
   query measures the cancellation latency on a million records.

@@ -365,13 +365,13 @@ async fn limits_and_bad_steps_are_400() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{out}");
     bad("\"up\"")(&out);
 
-    // Names the page has no control for, an unknown name in a step, a step that is not an
+    // Names the page has no control for, a text as the time limit, an unknown name in a step, a step that is not an
     // object, and bodies of the wrong shape are all 400.
     for body in [
         json!({"index": "docs", "query": "*", "param": {}}),
         json!({"index": "docs", "query": "*", "scorer": "BM25STD"}),
         json!({"index": "docs", "query": "*", "language": "english"}),
-        json!({"index": "docs", "query": "*", "timeout_ms": 5}),
+        json!({"index": "docs", "query": "*", "timeout_ms": "5"}),
         json!({"index": "docs", "query": "*", "steps": [{"filter": "1", "extra": 1}]}),
         json!({"index": "docs", "query": "*", "steps": [{"limit": {"count": 1, "x": 1}}]}),
         json!({"index": "docs", "query": "*", "steps": [["filter", "1"]]}),

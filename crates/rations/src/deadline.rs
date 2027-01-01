@@ -9,15 +9,22 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::{Error, Result};
 
+/// When the work of a query has to end: a moment to count from, and the time it has. The default is no
+/// limit.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Deadline(Option<(Instant, u64)>);
+pub struct Deadline(Option<(Instant, Duration)>);
 
 impl Deadline {
+    /// The limit that passes `limit` after `start`.
+    pub fn after(start: Instant, limit: Duration) -> Self {
+        Self(Some((start, limit)))
+    }
+
     pub(crate) fn new(ms: Option<u64>) -> Self {
         // The command parser reports out-of-range values as validation errors.
         Self(
             ms.filter(|&ms| ms > 0 && i64::try_from(ms).is_ok())
-                .map(|ms| (Instant::now(), ms)),
+                .map(|ms| (Instant::now(), Duration::from_millis(ms))),
         )
     }
 
@@ -26,18 +33,18 @@ impl Deadline {
     }
 
     pub(crate) fn remaining(self) -> Result<Option<Duration>> {
-        let Some((start, ms)) = self.0 else {
+        let Some((start, limit)) = self.0 else {
             return Ok(None);
         };
-        let limit = Duration::from_millis(ms);
         let elapsed = start.elapsed();
         if elapsed >= limit {
-            return Err(Error::QueryTimeout(ms));
+            return Err(self.timeout());
         }
         Ok(Some(limit - elapsed))
     }
 
-    pub(crate) fn check(self) -> Result<()> {
+    /// Fails with [`Error::QueryTimeout`] once the limit has passed.
+    pub fn check(self) -> Result<()> {
         self.remaining().map(|_| ())
     }
 
@@ -100,12 +107,16 @@ impl Deadline {
     }
 
     fn timeout(self) -> Error {
-        Error::QueryTimeout(self.0.map_or(0, |(_, ms)| ms))
+        let ms = self.0.map_or(0, |(_, limit)| limit.as_millis());
+        Error::QueryTimeout(u64::try_from(ms).unwrap_or(u64::MAX))
     }
 
     #[cfg(test)]
     pub(crate) fn expired() -> Self {
-        Self(Some((Instant::now() - Duration::from_secs(1), 1)))
+        Self::after(
+            Instant::now() - Duration::from_secs(1),
+            Duration::from_millis(1),
+        )
     }
 }
 

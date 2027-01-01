@@ -7,13 +7,16 @@
 
 use std::sync::Arc;
 
-use rations::aggregate::{group_rows, run_steps, Aggregation, Outcome, Row, Totals};
+use rations::aggregate::{Aggregation, Outcome, Row, Totals};
 use rations::expr::{format_number, Val};
 use rations::query::parts::QueryParts;
+use rations::wire::{encode_parts, limit, outcome_of};
 
 use super::index::{self, IndexDef};
 use super::reply::Reply;
 use super::search::{self, status};
+use crate::query_limit::QueryLimit;
+use crate::reply_limit::search_error;
 use crate::route::{one_table, Route};
 use crate::Node;
 
@@ -35,7 +38,9 @@ pub(crate) fn parts_local(node: &crate::Node, args: &[Vec<u8>]) -> Result<Reply,
         .ok_or_else(|| search::missing(&name))?;
     // An aggregation has no page tokens: other synonym groups do not matter to it.
     let (args, _) = search::same_definition(def, args)?;
-    let aggregation = parse(def, &args)?;
+    let mut aggregation = parse(def, &args)?;
+    let deadline = QueryLimit::current().deadline();
+    limit(&mut aggregation.query, deadline);
     let collection = node
         .db
         .collection(&def.name)
@@ -43,8 +48,8 @@ pub(crate) fn parts_local(node: &crate::Node, args: &[Vec<u8>]) -> Result<Reply,
     let parts = node
         .view(collection)
         .query_parts(&aggregation.query)
-        .map_err(|e| Reply::err(e.to_string()))?;
-    Ok(Reply::Bulk(parts.encode()))
+        .map_err(search_error)?;
+    Ok(Reply::Bulk(encode_parts(&parts, deadline)?))
 }
 
 /// Runs a client's `FT.AGGREGATE` on the index `def`, which `args` names. With `same`, fails with
@@ -55,10 +60,11 @@ pub(crate) async fn run_on(
     args: &[Vec<u8>],
     same: bool,
 ) -> Reply {
-    let aggregation = match parse(def, args) {
+    let mut aggregation = match parse(def, args) {
         Ok(aggregation) => aggregation,
         Err(error) => return error,
     };
+    limit(&mut aggregation.query, QueryLimit::current().deadline());
     let command = if same {
         search::with_definition(def, args.to_vec(), false)
     } else {
@@ -101,15 +107,8 @@ async fn outcome_by(
         return super::documents::run(node, route, plan, same).await;
     }
     let parts = search::gather(node, route, args, b"FT._APARTS").await?;
-    let result =
-        QueryParts::merge(parts, &aggregation.query).map_err(|e| Reply::err(e.to_string()))?;
-    let rows = group_rows(&result, aggregation);
-    let (total, rows) = run_steps(&aggregation.later, result.total, rows)?;
-    Ok(Outcome {
-        rows,
-        totals: Totals::Whole(total),
-        warnings: Vec::new(),
-    })
+    let result = QueryParts::merge(parts, &aggregation.query).map_err(search_error)?;
+    Ok(outcome_of(&result, aggregation)?)
 }
 
 /// The reply of an aggregation's [`Outcome`].

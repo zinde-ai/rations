@@ -1665,9 +1665,13 @@ pub fn run(collection: &Collection, aggregation: &Aggregation) -> Result<Outcome
     if let Some(plan) = &aggregation.documents {
         return documents::run_until(collection, plan, aggregation.query.deadline);
     }
-    let result = collection.query(&aggregation.query)?;
+    outcome_of(&collection.query(&aggregation.query)?, aggregation)
+}
+
+/// What the steps of `aggregation` make of the merged groups of its first `group_by`.
+pub(crate) fn outcome_of(result: &QueryResult, aggregation: &Aggregation) -> Result<Outcome> {
     let deadline = aggregation.query.deadline;
-    let rows = group_rows_until(&result, aggregation, deadline);
+    let rows = group_rows_until(result, aggregation, deadline);
     let (total, rows) = run_steps_until(&aggregation.later, result.total, rows, deadline)?;
     Ok(Outcome {
         rows,

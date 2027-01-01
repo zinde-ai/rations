@@ -20,6 +20,7 @@
 use std::sync::Arc;
 
 use crate::collection::RecordFields;
+use crate::deadline::Deadline;
 use crate::error::{Error, Result};
 use crate::query::group::{self, ExactSum, FieldAcc, GroupAcc, GroupPlan, GroupValues};
 use crate::query::sort::{self, Candidate, SortValue};
@@ -264,19 +265,29 @@ impl QueryParts {
     /// Encodes the parts to bytes, for sending to the node that merges them.
     /// [`decode`](Self::decode) reads them back, exactly.
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_until(Deadline::default()).unwrap_or_default()
+    }
+
+    pub(crate) fn encode_until(&self, deadline: Deadline) -> Result<Vec<u8>> {
+        // Also for the loops that made the parts.
+        deadline.check()?;
         let mut out = MAGIC.to_vec();
         match &self.kind {
             Kind::Rows { total, rows } => {
                 out.push(0);
                 put_u64(&mut out, *total);
                 put_len(&mut out, rows.len());
-                rows.iter().for_each(|row| put_row(&mut out, row));
+                for (i, row) in rows.iter().enumerate() {
+                    deadline.at(i)?;
+                    put_row(&mut out, row);
+                }
             }
             Kind::Sorted { total, rows } => {
                 out.push(1);
                 put_u64(&mut out, *total);
                 put_len(&mut out, rows.len());
-                for r in rows {
+                for (i, r) in rows.iter().enumerate() {
+                    deadline.at(i)?;
                     put_len(&mut out, r.values.len());
                     r.values.iter().for_each(|v| put_sort_value(&mut out, v));
                     put_row(&mut out, &r.row);
@@ -285,7 +296,8 @@ impl QueryParts {
             Kind::Groups(groups) => {
                 out.push(2);
                 put_len(&mut out, groups.len());
-                for (values, acc) in groups {
+                for (i, (values, acc)) in groups.iter().enumerate() {
+                    deadline.at(i)?;
                     put_len(&mut out, values.as_slice().len());
                     values
                         .as_slice()
@@ -295,13 +307,17 @@ impl QueryParts {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// Decodes parts written by [`encode`](Self::encode). Fails with
     /// [`Error::InvalidQueryParts`] on bytes that are truncated, have trailing bytes,
     /// are in another format version, or hold invalid numbers.
     pub fn decode(bytes: &[u8]) -> Result<QueryParts> {
+        Self::decode_until(bytes, Deadline::default())
+    }
+
+    pub(crate) fn decode_until(bytes: &[u8], deadline: Deadline) -> Result<QueryParts> {
         let mut r = Reader::new(bytes);
         if r.take(MAGIC.len())? != MAGIC {
             return Err(bad("not query parts, or an unknown version"));
@@ -309,12 +325,12 @@ impl QueryParts {
         let kind = match r.u8()? {
             0 => {
                 let total = r.u64()?;
-                let rows = r.list(Reader::row)?;
+                let rows = r.list_until(deadline, Reader::row)?;
                 Kind::Rows { total, rows }
             }
             1 => {
                 let total = r.u64()?;
-                let rows = r.list(|r| {
+                let rows = r.list_until(deadline, |r| {
                     let values = r.list(Reader::sort_value)?;
                     Ok(SortedRow {
                         values,
@@ -323,7 +339,7 @@ impl QueryParts {
                 })?;
                 Kind::Sorted { total, rows }
             }
-            2 => Kind::Groups(r.list(|r| {
+            2 => Kind::Groups(r.list_until(deadline, |r| {
                 let values = GroupValues::new(r.list(Reader::sort_value)?);
                 Ok((values, r.acc()?))
             })?),
@@ -606,14 +622,20 @@ impl<'a> Reader<'a> {
             .map_err(|_| bad("text is not UTF-8"))
     }
 
-    pub(crate) fn list<T>(
+    pub(crate) fn list<T>(&mut self, read: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        self.list_until(Deadline::default(), read)
+    }
+
+    fn list_until<T>(
         &mut self,
+        deadline: Deadline,
         mut read: impl FnMut(&mut Self) -> Result<T>,
     ) -> Result<Vec<T>> {
         let n = self.len()?;
         // Grown element by element, so a count is never allocated before its data is.
         let mut items = Vec::new();
-        for _ in 0..n {
+        for i in 0..n {
+            deadline.at(i)?;
             items.push(read(self)?);
         }
         Ok(items)
