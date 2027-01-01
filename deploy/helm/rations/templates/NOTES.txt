@@ -73,3 +73,8 @@ DEPRECATED: the S3 sink (the s3.* values) is deprecated and will be removed.
 Durability comes from replicas (replicas, defaultAcks) and local snapshots (--snapshot-dir);
 see docs/OPERATIONS.md in the rations repository.
 {{- end }}
+{{- $policy := default dict .Values.networkPolicy }}
+{{- if and $policy.enabled (not $policy.allowFrom) }}
+WARNING: networkPolicy.enabled is on and networkPolicy.allowFrom is empty: no app can connect to this cluster.
+Name the clients in networkPolicy.allowFrom.
+{{- end }}

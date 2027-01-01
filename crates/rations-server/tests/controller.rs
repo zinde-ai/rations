@@ -1527,8 +1527,8 @@ async fn without_an_answer_of_the_cluster_only_a_single_pod_is_changed() {
     assert_eq!(memory(&fake, 2), "3Gi");
 }
 
-/// A replica is not ready while its master is gone, but it has the keys and is about to lead. Pods that
-/// never get ready have none, and their template must be corrected.
+/// A pod that has the keys may just not be ready, such as a master that could not renew its lease for a
+/// moment. Pods that never get ready have none, and their template must be corrected.
 #[tokio::test(start_paused = true)]
 async fn a_change_waits_for_a_while_when_no_pod_is_ready() {
     let fake = rolling(2, 0).await;

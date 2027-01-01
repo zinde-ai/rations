@@ -144,6 +144,16 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   with the read would otherwise be passed over, and its replica may not have the newest confirmed write. The read
   itself cannot show this, because it may take long for good reasons. Any answer counts as a sign of life: a pod that
   does not lead refuses the read by itself.
+- **Decided (picked by Claude, 2027-01-01):** only the newest health check of a pod counts while a pod looks for
+  the master. The result of an older one, good or bad, is ignored, because it says nothing about the connection that
+  came after it. Otherwise a master whose connection broke for a moment could be passed over.
+- **Decided (picked by Claude, 2027-01-01):** a health check whose connection breaks is sent again, every 10 ms and
+  within the same 0.5 s. A check can go out on a connection that is just ending, and its failure then says nothing
+  about the pod. A refused connection is not tried again, so a pod that is gone holds up no read. The cost: a pod
+  that takes connections and closes them at once holds up a read for 0.5 s, as a silent one does.
+- **Decided (picked by Claude, 2027-01-01):** a health check that was sent runs to its end, at most 0.5 s, also when the
+  read has its answer before that. A pod closes a connection on which many calls are cancelled, and with many
+  reads at once the cancelled checks would cut off a master that is just back.
 - **Decided (picked by Claude, 2027-01-01):** the pod that asks says in its request that it found no master, and
   only then a replica answers a `MASTER` read. A replica alone cannot know whether another pod still reaches the
   master. A pod of an older version ignores the remark and refuses, so an upgrade needs no order.
@@ -157,6 +167,12 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   after one lease duration, which it knows from the renewals it still sees. Otherwise its answers would grow
   older without an end. Earlier it cannot tell this from a dead master, and a new term gives it that time again
   to find the new master.
+- **Decided (picked by Claude, 2027-01-01):** a replica that a master feeds is not cut off, however long it takes to
+  catch up. It counts as fed from the first message of the master until that stream ends. A stream that goes silent
+  is closed after about 5 s, so a dead connection does not keep the replica ready for good.
+- **Decided (picked by Claude, 2027-01-01):** if the master that fed a replica is lost before the replica caught up,
+  the lease duration counts anew from that loss, because the replica did hear from the master until then. The cost: a
+  replica whose stream breaks again and again, but each time brings a message, stays ready.
 - **Decided (picked by Claude, 2027-01-01):** if no replica may take over, the replicas go on answering reads
   until a pod leads or they must replace their data. Old answers are of more use than none, and nobody can write
   meanwhile.
@@ -1237,8 +1253,9 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
 - **Decided (picked by Claude, 2026-12-25):** the controller holds a change of a StatefulSet with two or more replicas back
   while no other pod than the first one that Kubernetes stops is sure to have the keys and to stay. Reason:
   Kubernetes stops the highest pod at once, also when the lower ones still restart for the change before and have
-  copied nothing. When no pod is ready the change waits for 60 s and not for good: in a failover the replica with the
-  keys is not ready either, but pods that never start must be correctable.
+  copied nothing. When no pod is ready the change waits for 60 s and not for good: a pod that has the keys may just
+  not be ready, such as a master that could not renew its lease for a moment, but pods that never start must be
+  correctable.
 - **Decided (picked by Claude, 2026-12-25):** the pods of an added partition take the addresses of the chart's partitions
   from the chart's layout, not from the controller's. Reason: with `autoGrow` off nobody updates the latter, and a
   restarted pod would take new replicas of the chart out of the slot table. Writing only the addresses of its
@@ -1503,6 +1520,27 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   only with the value that was written: an empty answer of a new master is no recovery.
 - **Decided (picked by Claude, 2027-01-01):** `make failover-test` fails only when a case cannot be measured, not when a
   time is long, because no target is set. It is not part of `make test`, which needs no Kubernetes.
+- **Decided (picked by Claude, 2027-01-01):** the chart makes one PodDisruptionBudget per partition with a fixed
+  `maxUnavailable: 1`. One budget for the whole release could still let all pods of a partition go. It needs no change of
+  the server: a new pod is ready only once it is in sync, so the next eviction waits for it.
+- **Decided (picked by Claude, 2027-01-01):** the budgets are on by default, also when an upgrade with `--reuse-values` does
+  not know the value, because a drain should be safe without extra work.
+- **Decided (picked by Claude, 2027-01-01):** with `replicas: 1` there is no budget. One that allows an eviction protects
+  nothing, and one that forbids it blocks every drain.
+- **Decided (picked by Claude, 2027-01-01):** with `autoGrow` the chart makes the budgets up to `autoGrow.maxPartitions` in
+  advance. A budget without pods does no harm, and the controller needs no new rights and no new code.
+- **Decided (picked by Claude, 2027-01-01):** users with budgets of their own delete them before the upgrade or turn off
+  those of the chart, because Kubernetes refuses to evict a pod that two budgets match. The guide says so.
+- **Decided (picked by Claude, 2027-01-01):** the NetworkPolicy is off by default, and when it is on it is closed to clients
+  until `networkPolicy.allowFrom` names them, as a list of NetworkPolicy peers. All calls share one port, so a policy that
+  is open to everyone would protect nothing. The notes of the chart warn while the list is empty.
+- **Decided (picked by Claude, 2027-01-01):** the NetworkPolicy limits only incoming traffic. Outgoing calls go to the
+  Kubernetes API, DNS, S3 and the receiver of the metrics, whose addresses the chart does not know.
+- **Decided (picked by Claude, 2027-01-01):** drains are tested by a script of their own (`make drain-test`, a `kind` cluster
+  of its own), because `make helm-test` uses a cluster of the user, whose nodes must not be drained.
+- **Decided (picked by Claude, 2027-01-01):** the drain test starts all pods on one worker, because only then would a drain
+  without a budget take a whole partition at once. It looks at ready pods all the time, and at the records and the
+  replicas in sync after the drains, because `ClusterStatus` may name no master for some seconds during a failover.
 
 ## Open questions
 The owner answers each, or an agent chooses (see the top of this file). Delete the line

@@ -180,6 +180,24 @@ service:
   type: ClusterIP
   annotations: {}
 
+# A PodDisruptionBudget per partition: a node drain then evicts one pod of a partition at a time, and the next
+# one only when the replacement is in sync. With `replicas: 1` there is none, because it would block every drain.
+# Kubernetes evicts no pod that two budgets match: delete budgets of your own first.
+podDisruptionBudget:
+  enabled: true
+
+# A NetworkPolicy for the incoming calls of the data pods. It needs a network plugin that enforces such policies.
+networkPolicy:
+  # Only the pods of this release may connect then, and the clients in `allowFrom`.
+  enabled: false
+  # The clients: a list of Kubernetes NetworkPolicyPeer, such as
+  #   - podSelector: {matchLabels: {app: shop}}
+  #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: jobs}}
+  #   - ipBlock: {cidr: 192.0.2.0/28}
+  # The range of an ipBlock is for addresses outside the cluster. It must not cover those of the pods, because that
+  # could let every pod connect.
+  allowFrom: []
+
 terminationGracePeriodSeconds: 30
 
 podAnnotations: {}

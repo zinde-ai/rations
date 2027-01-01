@@ -90,8 +90,41 @@ headless client Service (ready pods only), a ConfigMap with the partitions and t
 (`<release>-layout`), a ServiceAccount, and a namespaced Role and RoleBinding (see
 [Rights of the pods](#rights-of-the-pods)). With `autoGrow.enabled` there is a controller as well (see
 [Let the cluster grow by itself](#let-the-cluster-grow-by-itself)). Pods start in parallel and are **ready** when
-they can take traffic: a master once it has restored, a replica once it is in sync. The chart creates
-no PodDisruptionBudget or NetworkPolicy; add your own.
+they can take traffic: a master once it has restored, a replica once it is in sync.
+
+**Node drains.** With two or more replicas the chart also creates a PodDisruptionBudget per partition, `<release>-p<n>`.
+A node drain then evicts one pod of a partition at a time, and the next one only when the replacement is in sync, so
+the partition keeps its data even if all its pods sit on the drained node. Note:
+
+- The drain waits for the replacements, so it takes longer with large partitions. If a replacement finds no node, the
+  drain waits until it does.
+- The drain also waits while any pod of the partition stays not ready for another reason, such as a crash loop or a
+  replica that never gets in sync. A node with a healthy pod of that partition then cannot be drained until the
+  pod that is not ready is fixed.
+- **With `replicas: 1` there is no budget**, because it would block every drain. A drain then takes the partition down,
+  and its data is gone too without `persistence.enabled` or the S3 sink.
+- A budget does not help when a node fails without a drain. Spread the pods over nodes for that (`affinity`,
+  `topologySpreadConstraints`).
+- Kubernetes refuses to evict a pod that two budgets match, so do not add one of your own for these pods.
+
+**NetworkPolicy.** With `networkPolicy.enabled` only the pods of the release, the controller of the release (with
+`autoGrow`) and the clients in `networkPolicy.allowFrom` may connect to the data pods, and only to the gRPC port. While
+the list is empty, no client outside the release can connect. Each entry is a peer as in a Kubernetes NetworkPolicy:
+
+```yaml
+networkPolicy:
+  enabled: true
+  allowFrom:
+    - podSelector: {matchLabels: {app: shop}}          # pods in the namespace of the release
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: jobs}}
+    - ipBlock: {cidr: 192.0.2.0/28}                    # addresses outside the cluster
+```
+
+Keep the range of an `ipBlock` narrow. It must not cover the addresses of the pods, because that could let every pod
+connect.
+
+It works only with a network plugin that enforces such policies; with another one it is ignored without an error. It
+does not limit what the pods call: the Kubernetes API, DNS, S3 and the receiver of the metrics.
 
 ### Check it
 
@@ -107,7 +140,8 @@ Every partition should show a `master`, `replicas` with `inSync: true`, and `gen
 on that cluster, by hand and by itself. `make grow-test`, with the same two, lets a cluster grow from 2 to 5 partitions
 while it is written to and pods die, and prints the times. `make e2e` runs the whole story (load, kill a master, kill every pod, check the data) on
 a local `kind` cluster. `make failover-test` measures, on a `kind` cluster of its own, how long writes and reads fail
-when the master is killed, deleted or its node drained.
+when the master is killed, deleted or its node drained. `make drain-test` drains the nodes of another one in turn and
+checks that no partition loses its data, and that the NetworkPolicy lets only the named clients in.
 
 ### Rights of the pods
 
@@ -258,6 +292,11 @@ them.
   upgraded pod of each partition while the old pods keep serving (with one pod per partition there is
   none, so that partition is down until the rollback); `helm rollback` is the way back.
   To use the new version, install a new cluster and load the data from its source.
+- **Delete PodDisruptionBudgets of your own for the data pods before you upgrade** from a version whose chart made none,
+  or set `podDisruptionBudget.enabled=false`. The chart makes them by default, also with `--reuse-values`, and
+  Kubernetes refuses to evict a pod that two budgets match, so a drain would not end.
+- **Turning the budgets or the NetworkPolicy on or off** restarts no pod. Name the clients in `networkPolicy.allowFrom`
+  in the same upgrade that turns the policy on.
 - **Changing `replicas`** restarts no running pod. New pods add themselves to the slot table when they
   start. After scaling down, the removed pods stay in it until some pod restarts: until then calls that
   try one skip it.
@@ -534,8 +573,10 @@ What else to know:
   Kubernetes starts no pods for a StatefulSet whose name has more than 52 characters, so the chart refuses a maximum
   whose last partition would have such a name.
 - **A NetworkPolicy of yours must admit the controller** (`app.kubernetes.io/name: rations-controller`) to port 50051 of
-  the data pods, and let it reach the Kubernetes API.
-- **A PodDisruptionBudget per partition does not cover added ones**: add one for each.
+  the data pods, and let it reach the Kubernetes API. The one of the chart (`networkPolicy.enabled`) admits it.
+- **Added partitions have a PodDisruptionBudget too.** The chart makes those of all partitions up to
+  `autoGrow.maxPartitions` in advance; one without pods does no harm. If you turn `autoGrow` off, only the partitions
+  below `partitions` keep theirs.
 
 #### How long growing takes
 
@@ -858,6 +899,9 @@ for it.
 | `resources.limits.memory` | `1Gi` | pod | Memory limit; there is no CPU limit. The server reads it from its container; it decides how much data a partition takes (see [Sizing](#sizing)). |
 | `service.type` | `ClusterIP` | client Service | Type of the client Service. |
 | `service.annotations` | `{}` | client Services | Annotations of the client Service and of the headless client Service. |
+| `podDisruptionBudget.enabled` | `true` | PodDisruptionBudget | A budget per partition, so that a node drain evicts one pod of it at a time. With `replicas: 1` there is none. See [Install](#install). |
+| `networkPolicy.enabled` | `false` | NetworkPolicy | Only the pods of the release and the clients in `networkPolicy.allowFrom` may connect to the data pods. Needs a network plugin that enforces such policies. See [Install](#install). |
+| `networkPolicy.allowFrom` | `[]` | NetworkPolicy | The clients that may connect: a list of Kubernetes `NetworkPolicyPeer` (`podSelector`, `namespaceSelector`, `ipBlock`). Empty: no app can connect. |
 | `terminationGracePeriodSeconds` | `30` | pod | Grace period of a pod. How to choose it: [Failover](#failover), "Choosing". |
 | `podAnnotations` | `{}` | pod | Extra pod annotations. |
 | `podLabels` | `{}` | pod | Extra pod labels. |
