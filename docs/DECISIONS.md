@@ -666,7 +666,7 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
     limit, so they take the task of their own described above, and the calling thread reads the shards. With 8 clients
     at once the server answers 6% to 35% more of them. Some cost more than 3% all the same: on one partition the sorted range
     search and the aggregations take 4% to 5% longer for a single client (12 to 16 µs), and the aggregations
-    and the sorted search on three partitions use 3% to 7% more processor time.
+    and the sorted search on three partitions use 3% to 5% more processor time.
   - Measured with the queries of `make bench-grpc` in a release build, on a quiet machine with 16 CPUs: 10,000 hashes, all
     pods in one process, and nothing that reaches its limit. "Before" is commit `1af11aa`, which only validates
     `timeout_ms`. "After" is the server with all that is described above: the limit on every partition, the task of its own and

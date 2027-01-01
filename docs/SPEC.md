@@ -863,7 +863,7 @@ themselves, and a pod that dies meanwhile loses nothing.
   - The time counts from when the pod got the call, with the wait for a thread, for an index change and for other
     partitions, and with merging. Every step of the call has this one limit. Work that still waits when it passes never begins.
   - `timeout_ms` of 0, or none, leaves only the client's deadline. A value above 9223372036854775807 is
-    `INVALID_ARGUMENT`.
+    `INVALID_ARGUMENT`. A limit longer than one year counts as one year.
   - The server ends its work a tenth of the time before the client's deadline, at most 20 ms, so that its error still
     arrives. `timeout_ms` is not shortened. When both pass at the same moment, the error names `timeout_ms`.
   - The text says which limit passed, and so does the metadata key `rations-time-limit`: `timeout_ms` or `client_deadline`.
