@@ -1051,6 +1051,33 @@ fn wrong_settings_are_refused_before_anything_starts() {
     assert_refused(&small, "a small server", &["CORES", "server-box"]);
 }
 
+/// The clients could otherwise write their records into the server of somebody else.
+#[test]
+fn a_port_that_another_server_uses_is_refused() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for (case, partitions, host, offset) in [
+        ("the first port is taken", "1", "127.0.0.1", 0),
+        ("the second port is taken", "1,2", "127.0.0.1", 1),
+        ("the port is taken on every address", "1", "0.0.0.0", 0),
+    ] {
+        let mut setup = Setup::without_programs("port");
+        setup.set(&[("PARTITIONS", partitions)]);
+        let port = setup.port + offset;
+        let mut other = Bystander::start(&format!("{host}:{port}"));
+        assert_refused(&setup, case, &["PORT"]);
+        other.assert_alive(case);
+        let indexes = runtime.block_on(async {
+            let mut client = RationsClient::new(channel(port));
+            client.list_indexes(pb::ListIndexesRequest {}).await
+        });
+        let names = indexes
+            .expect("the other server answers")
+            .into_inner()
+            .names;
+        assert!(names.is_empty(), "{case}: it was written to: {names:?}");
+    }
+}
+
 // ---------------------------------------------------------------- C5
 
 /// Ends the run with a failure, and checks what it says.
@@ -1120,14 +1147,22 @@ fn a_server_that_dies_fails_the_run() {
 struct Bystander(Child);
 
 impl Bystander {
-    fn start(setup: &Setup) -> Self {
-        let child = Command::new(setup.bin().join("rations-server"))
-            .args(["--listen", &format!("127.0.0.1:{}", setup.port + 3)])
+    /// Returns when it listens.
+    fn start(listen: &str) -> Self {
+        let child = Command::new(&programs()[0])
+            .args(["--listen", listen])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
-        Self(child.unwrap())
+        let mut server = Self(child.unwrap());
+        let began = Instant::now();
+        while std::net::TcpStream::connect(listen).is_err() {
+            server.assert_alive("before the run");
+            assert!(began.elapsed() < SOON, "nothing listens on {listen}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        server
     }
 
     fn assert_alive(&mut self, when: &str) {
@@ -1149,7 +1184,7 @@ impl Drop for Bystander {
 #[test]
 fn nothing_is_left_behind() {
     let setup = Setup::new("left");
-    let mut bystander = Bystander::start(&setup);
+    let mut bystander = Bystander::start(&format!("127.0.0.1:{}", setup.port + 3));
 
     let mut run = setup.start();
     run.wait_for(1, 0);
