@@ -144,6 +144,9 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   with the read would otherwise be passed over, and its replica may not have the newest confirmed write. The read
   itself cannot show this, because it may take long for good reasons. Any answer counts as a sign of life: a pod that
   does not lead refuses the read by itself.
+- **Decided (picked by Claude, 2027-01-01):** only the newest health check of a pod counts while a pod looks for
+  the master. The result of an older one, good or bad, is ignored, because it says nothing about the connection that
+  came after it. Otherwise a master whose connection broke for a moment could be passed over.
 - **Decided (picked by Claude, 2027-01-01):** the pod that asks says in its request that it found no master, and
   only then a replica answers a `MASTER` read. A replica alone cannot know whether another pod still reaches the
   master. A pod of an older version ignores the remark and refuses, so an upgrade needs no order.
@@ -157,6 +160,12 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   after one lease duration, which it knows from the renewals it still sees. Otherwise its answers would grow
   older without an end. Earlier it cannot tell this from a dead master, and a new term gives it that time again
   to find the new master.
+- **Decided (picked by Claude, 2027-01-01):** a replica that a master feeds is not cut off, however long it takes to
+  catch up. It counts as fed from the first message of the master until that stream ends. A stream that goes silent
+  is closed after about 5 s, so a dead connection does not keep the replica ready for good.
+- **Decided (picked by Claude, 2027-01-01):** if the master that fed a replica is lost before the replica caught up,
+  the lease duration counts anew from that loss, because the replica did hear from the master until then. The cost: a
+  replica whose stream breaks again and again, but each time brings a message, stays ready.
 - **Decided (picked by Claude, 2027-01-01):** if no replica may take over, the replicas go on answering reads
   until a pod leads or they must replace their data. Old answers are of more use than none, and nobody can write
   meanwhile.
@@ -1169,8 +1178,9 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
 - **Decided (picked by Claude, 2026-12-25):** the controller holds a change of a StatefulSet with two or more replicas back
   while no other pod than the first one that Kubernetes stops is sure to have the keys and to stay. Reason:
   Kubernetes stops the highest pod at once, also when the lower ones still restart for the change before and have
-  copied nothing. When no pod is ready the change waits for 60 s and not for good: in a failover the replica with the
-  keys is not ready either, but pods that never start must be correctable.
+  copied nothing. When no pod is ready the change waits for 60 s and not for good: a pod that has the keys may just
+  not be ready, such as a master that could not renew its lease for a moment, but pods that never start must be
+  correctable.
 - **Decided (picked by Claude, 2026-12-25):** the pods of an added partition take the addresses of the chart's partitions
   from the chart's layout, not from the controller's. Reason: with `autoGrow` off nobody updates the latter, and a
   restarted pod would take new replicas of the chart out of the slot table. Writing only the addresses of its

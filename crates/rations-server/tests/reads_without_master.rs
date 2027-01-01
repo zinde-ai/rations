@@ -13,6 +13,7 @@ use rations_server::pb::admin_client::AdminClient;
 use rations_server::pb::{
     self, aggregate_step::Kind as Step, IndexFieldType as Type, ReadPreference as Preference,
 };
+use rations_server::router::FORWARDED;
 use tokio::task::JoinHandle;
 use tonic::transport::Channel;
 use tonic::{Code, Status};
@@ -734,6 +735,77 @@ async fn a_replica_that_lost_its_master_stays_ready() {
         watched.never_lapsed("a replica without a master").await;
     }
     assert_eq!(cluster.successor(), None);
+}
+
+/// Reads the record `r:3` of `pod` itself, which sends the read to no other. With `no_master` as if a
+/// pod had found no master for it.
+async fn own_record(pod: &Pod, no_master: bool) -> Result<pb::GetResponse, Status> {
+    let preference = if no_master {
+        Preference::Master
+    } else {
+        Preference::ReplicaOk
+    };
+    let mut request = tonic::Request::new(pb::GetRequest {
+        collection: "c".to_owned(),
+        key: "r:3".to_owned(),
+        read_preference: preference as i32,
+    });
+    let metadata = request.metadata_mut();
+    metadata.insert(FORWARDED, "1".parse().unwrap());
+    if no_master {
+        metadata.insert("x-rations-no-master", "1".parse().unwrap());
+    }
+    let reply = data(pod.direct).await.get(request).await?;
+    Ok(reply.into_inner())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_catches_up_slowly_stays_ready() {
+    let cluster = Cluster::start(&Setup::new(2, false, LEASE)).await;
+    let [a, b] = &cluster.pods[..] else {
+        unreachable!()
+    };
+    seed(a.addr()).await;
+    cluster.replicated().await;
+    // About 4 MB, of which the new stream lets only the first part through.
+    let values: Vec<String> = (0..500)
+        .map(|i| (0..8000).map(|at| noise(i * 8000 + at)).collect())
+        .collect();
+    let watched = Watched::start(b);
+    a.stream.close();
+    wait_until("the replica to lose its master", || !b.node.is_synced()).await;
+    assert!(own_record(b, true).await.unwrap().found);
+
+    let records = a.node.database().collection("c").unwrap();
+    for (i, value) in values.iter().enumerate() {
+        let fields = [("v", value.as_bytes())];
+        records.insert(&format!("big:{i}"), &fields).unwrap();
+    }
+    let (before, all) = (b.node.applied_lsn(), a.node.database().latest_lsn());
+    a.stream.stall_new_ones_after(2_000_000);
+    a.stream.open();
+    wait_until("the master to feed the replica", || {
+        b.node.applied_lsn() > before
+    })
+    .await;
+    let fed = Instant::now();
+    while fed.elapsed() < LEASE * 2 + LEASE / 2 {
+        assert!(own_record(b, false).await.unwrap().found);
+        let refused = own_record(b, true).await.unwrap_err();
+        assert_eq!(refused.code(), Code::Unavailable, "{refused}");
+        assert!(!b.node.is_synced() && b.node.applied_lsn() < all);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(a.node.is_master() && !b.node.is_master());
+
+    // Nothing holds it up any more.
+    a.stream.close();
+    a.stream.stall_new_ones_after(u64::MAX);
+    a.stream.open();
+    b.in_sync_with(a).await;
+    watched
+        .never_lapsed("a replica that catches up slowly")
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
