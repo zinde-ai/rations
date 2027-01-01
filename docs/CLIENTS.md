@@ -59,8 +59,8 @@ addresses of the pods, so that it can spread its calls over them and go on when 
   `UNAVAILABLE` (a pod went away, also in the middle of its answer, or a partition is failing over) is tried
   again on another pod when that is safe. By default there are at most 20 tries, with growing waits between them
   (50 ms, doubling, at most 500 ms, each shortened by up to half at random). The waits add up to between 4 and
-  8 seconds, longer than a failover with the chart's default lease takes. A read is tried again, and so is a write that gives the same result when done twice
-  (`HashSet`, `HashSetMany`, `HashRemove`, `Delete`, `Expire`, `SuggestAdd` without `incr`, `SetSynonymGroup`).
+  8 seconds, longer than a failover with the chart's default lease takes. A read is tried again, and so is a
+  write that gives the same result when done twice (`HashSet`, `HashSetMany`, `HashRemove`, `Delete`, `Expire`, `SuggestAdd` without `incr`, `SetSynonymGroup`).
   A write that would count twice (`HashIncrement`, `HashSetIfAbsent`, `SuggestAdd` with `incr`, creating an
   index or a cursor, reading a cursor, deleting an alias or a synonym group) is never sent a second time once
   a pod may have started it. It fails with `UNAVAILABLE`, also during a failover, and you decide.
@@ -69,7 +69,8 @@ addresses of the pods, so that it can spread its calls over them and go on when 
   at most 0.35 seconds, and with 1 nothing is tried again. Writes then fail during a failover.
 - **Reads while a master is away.** A replica answers them until a new master leads, with no change in your app.
   Such an answer may miss the last writes, also your own, and nothing in it says so. Writes that are safe to
-  repeat wait in the client until the new master leads; those that would count twice can fail with `UNAVAILABLE`. See [Failover](OPERATIONS.md#failover).
+  repeat are tried again by the client until a new master leads or the time limit passes; those that would count
+  twice can fail with `UNAVAILABLE`. See [Failover](OPERATIONS.md#failover).
 - **A pod that is loading its snapshot** has its port open but refuses every call before it starts it. It says so
   with the metadata key `rations-not-started` on its `UNAVAILABLE`. Both clients then try another pod for every kind
   of call, also one that would count twice, with the same number of tries and within the same deadline. Do the same
