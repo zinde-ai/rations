@@ -1153,8 +1153,8 @@ Other cases:
 - **A master that loses the Kubernetes API** cannot renew; `leaseDurationMs` after its last renewal began it stops
   writing and feeding replicas (it still answers `MASTER` reads). So an API outage of more than about `leaseDurationMs`
   less `leaseRenewMs` (1.5 s with the defaults) stops every partition's writes. They go on once the API answers. A single
-  call that hangs does not: the master gives it up after half of that time and tries again. Running pods keep the slot table they have; a pod that starts waits for the API
-  before it serves. If the outage begins just as slots change owner, reads and writes of keys in those
+  call that hangs does not: with the defaults the master gives it up after 0.75 s and tries again at once. Running pods
+  keep the slot table they have; a pod that starts waits for the API before it serves. If the outage begins just as slots change owner, reads and writes of keys in those
   slots, index changes, and searches and other reads over all keys fail with `UNAVAILABLE` until the API
   answers again. Reads and writes of other keys go on, but if the master of the partition that gives the
   slots away changes meanwhile, the new one answers nothing for that partition until then.
