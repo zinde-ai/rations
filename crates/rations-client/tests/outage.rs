@@ -323,6 +323,26 @@ async fn calls_that_hang_do_not_hide_the_recovery() {
     }
 }
 
+/// Calls that hang for a short time fail only at their limit of 2 s. The recovery is seen before that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hang_shorter_than_the_limit_of_a_call_is_not_rounded_up() {
+    let gate = Gate::new(cluster(1).await[0]).await;
+    let mut probe = Probe::start(&gate);
+    let down = Duration::from_millis(500);
+
+    let now = probe.now();
+    gate.set(Way::Silent);
+    until(now, down + MARGIN).await;
+    gate.set(Way::Open);
+    until(now, Duration::from_secs(4)).await;
+
+    for times in probe.end().recovered() {
+        assert!(times.first_good >= down.as_millis(), "{times:?}");
+        assert!(times.first_good < 1800, "{times:?}");
+        assert!(times.last_failed >= 2000, "{times:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_good_call_before_the_failure_is_no_recovery() {
     let gate = Gate::new(cluster(1).await[0]).await;
