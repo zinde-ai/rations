@@ -15,7 +15,7 @@ use rations::wire::{encode_parts, limit, outcome_of};
 use super::index::{self, IndexDef};
 use super::reply::Reply;
 use super::search::{self, status};
-use crate::query_limit::QueryLimit;
+use crate::query_limit::{apart, QueryLimit};
 use crate::reply_limit::search_error;
 use crate::route::{one_table, Route};
 use crate::Node;
@@ -70,11 +70,18 @@ pub(crate) async fn run_on(
     } else {
         args.to_vec()
     };
-    let rows = outcome(node, &aggregation, &command, same);
     match aggregation.cursor {
         // The pod asked keeps the rows and hands them out in batches (T111).
-        Some(options) => super::cursor::open(node, &def.name, options, rows).await,
-        None => match rows.await {
+        Some(options) => {
+            let asked = Arc::clone(node);
+            let rows = async move { outcome(&asked, &aggregation, &command, same).await };
+            let rows = async {
+                let made = apart(rows).await;
+                made.unwrap_or_else(|status| Err(super::keys::status_reply(&status, false)))
+            };
+            super::cursor::open(node, &def.name, options, rows).await
+        }
+        None => match outcome(node, &aggregation, &command, same).await {
             Ok(outcome) => outcome.reply(),
             Err(error) => error,
         },

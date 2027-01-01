@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use tonic::{Request, Response, Status};
 
-use crate::query_limit::QueryLimit;
+use crate::query_limit::{apart, QueryLimit};
 use crate::{pb, typed, Node};
 
 /// Serves the `Rations` service on a node.
@@ -352,10 +352,10 @@ impl pb::rations_server::Rations for RationsService {
         request: Request<pb::SearchRequest>,
     ) -> Result<Response<pb::SearchResponse>, Status> {
         let limit = self.limit(&request, request.get_ref().timeout_ms);
-        limit
-            .hold(typed::search::search(&self.node, request.into_inner()))
-            .await
-            .map(Response::new)
+        let (node, request) = (Arc::clone(&self.node), request.into_inner());
+        let work = async move { typed::search::search(&node, request).await };
+        let answer = limit.hold(async { apart(work).await? }).await;
+        answer.map(Response::new)
     }
 
     async fn aggregate(
@@ -363,19 +363,17 @@ impl pb::rations_server::Rations for RationsService {
         request: Request<pb::AggregateRequest>,
     ) -> Result<Response<pb::AggregateResponse>, Status> {
         let limit = self.limit(&request, request.get_ref().timeout_ms);
-        limit
-            .hold(typed::aggregate::aggregate(
-                &self.node,
-                request.into_inner(),
-            ))
-            .await
-            .map(Response::new)
+        let (node, request) = (Arc::clone(&self.node), request.into_inner());
+        let work = async move { typed::aggregate::aggregate(&node, request).await };
+        let answer = limit.hold(async { apart(work).await? }).await;
+        answer.map(Response::new)
     }
 
     async fn aggregate_cursor(
         &self,
         request: Request<pb::AggregateCursorRequest>,
     ) -> Result<Response<pb::CursorBatchResponse>, Status> {
+        // Only the rows are made apart: a cursor must not open after the limit ended the call.
         let aggregate = request.get_ref().aggregate.as_ref();
         let limit = self.limit(&request, aggregate.and_then(|a| a.timeout_ms));
         limit

@@ -654,6 +654,9 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
     client's deadline covers them all.
   - The server uses the deadline checks of the engine through the hidden `rations::wire`, also for score statistics, merging
     and the steps after it. The library needs no new public API for that.
+  - The pod that was asked merges the parts in a task of its own, apart from the one that watches the limit. Merging large
+    parts takes more than 100 ms without a pause, and the error would else miss the client's deadline. A cursor is
+    opened in the watching task, so none is left open behind an error.
   - Only these queries stop waiting for a thread or an index change at their limit. Writes keep their rules, whole or not
     at all.
   - A limit above one year counts as one year, because the clock cannot hold every value that is allowed.

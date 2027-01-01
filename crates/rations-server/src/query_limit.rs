@@ -9,6 +9,9 @@
 //! pods differ, so no moment is sent. The limit among the words of a query does not count: a pod of
 //! an earlier version sends it, and does not expect the error.
 //!
+//! Merging the parts and shaping the answer take long without an `await`, and [`hold`](QueryLimit::hold)
+//! cannot look at the clock meanwhile. So that work has a task of its own ([`apart`]).
+//!
 //! What runs without a limit, such as every write, is not changed by this.
 
 use std::future::Future;
@@ -16,10 +19,12 @@ use std::time::{Duration, Instant};
 
 use rations::wire::Deadline;
 use rations_proto::{TIME_LIMIT, TIME_LIMIT_CLIENT, TIME_LIMIT_QUERY};
+use tokio::task::JoinSet;
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Code, Request, Status};
 
 use crate::acks::AckConfig;
+use crate::call_limit::in_place;
 
 /// The metadata key of the time that a query has left, in microseconds, in calls between pods.
 pub(crate) const TIME_LEFT: &str = "x-rations-time-left";
@@ -188,6 +193,26 @@ impl QueryLimit {
     }
 }
 
+/// Runs `work` of a query in a task of its own, so that the error of a passed limit does not wait for a long
+/// step of it. The task ends with the future that waits for it, at its next `await`; what it does until then
+/// ends at the limit by itself. So `work` may leave nothing behind, such as an open cursor.
+pub(crate) async fn apart<T: Send + 'static>(
+    work: impl Future<Output = T> + Send + 'static,
+) -> Result<T, Status> {
+    let limit = QueryLimit::current();
+    if limit.0.is_none() {
+        return Ok(work.await);
+    }
+    // Dropping the set ends the task.
+    let mut task = JoinSet::new();
+    task.spawn(in_place(LIMIT.scope(limit, work)));
+    match task.join_next().await {
+        Some(Ok(done)) => Ok(done),
+        Some(Err(error)) => Err(Status::internal(format!("server task failed: {error}"))),
+        None => Err(Status::internal("server task is missing")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,5 +268,20 @@ mod tests {
         let silent = hold(Status::deadline_exceeded("Timeout expired")).await;
         let silent = silent.unwrap_err();
         assert!(!silent.metadata().contains_key(TIME_LIMIT), "{silent:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_long_step_does_not_hold_up_the_error() {
+        let limit = QueryLimit::of_call(&AckConfig::default(), &MetadataMap::new(), Some(50));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        // A step that never looks at the clock, and ends only once the error is there.
+        let work = async move {
+            let _ = released.recv_timeout(Duration::from_secs(60));
+            assert!(QueryLimit::current().check().is_err());
+            Ok(())
+        };
+        let status = limit.hold(async { apart(work).await? }).await.unwrap_err();
+        assert!(release.send(()).is_ok(), "the step ended first");
+        assert!(status.message().contains("timeout_ms"), "{status:?}");
     }
 }
