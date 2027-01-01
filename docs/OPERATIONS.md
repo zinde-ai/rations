@@ -38,7 +38,8 @@ half-applied record and tells the client that a failure happened (the generation
 - **Any pod answers any request.** A pod forwards a write to the owning partition's master and fans a
   query out to every partition.
 - **Reads go to the master** of a partition unless the call allows a replica (`REPLICA_OK`). More
-  replicas spread search load only for such calls; they always add failover safety.
+  replicas spread search load only for such calls; they always add failover safety. While no master leads,
+  a replica answers every read, which may then miss the last writes (see [Failover](#failover)).
 - **The master of each partition is elected with a Kubernetes `Lease`** named `<release>-p<n>-leader`.
 - **Recovery** comes from replicas, and, with `persistence.enabled`, from local snapshots on a volume
   per pod. The S3 sink is deprecated.
@@ -161,8 +162,8 @@ them.
 
 ### Upgrade and uninstall
 
-- `helm upgrade` rolls each StatefulSet one pod at a time and waits for readiness. A replica is
-  ready only when in sync, so an upgrade never takes a partition down while a replica catches up.
+- `helm upgrade` rolls each StatefulSet one pod at a time and waits for readiness. A pod that
+  starts is ready only when in sync, so an upgrade never takes a partition down while a replica catches up.
   Use a call that the new version adds only when the upgrade is done: a pod of the old version answers
   it with an error. Wait with new fields of a request too, such as the `field_filters` of a search: a
   pod of the old version does not see them and answers as if they were not there.
@@ -1026,7 +1027,7 @@ How to react to a change:
 3. **Re-send writes whose outcome you do not know** (`DEADLINE_EXCEEDED`, `UNKNOWN`, `CANCELLED`).
 4. **Do not treat a missing key as proof of deletion** after a change.
 5. Reads allowed on replicas (`REPLICA_OK`) may lag the master; use `MASTER` (the default) to see
-   your own write.
+   your own write. While no master leads, a `MASTER` read may miss it too: a replica answers it.
 
 A query over several partitions has no global snapshot: each partition answers consistently on its own.
 
@@ -1036,7 +1037,9 @@ What happens when a master pod dies (chart defaults: lease 10 s, renewed every 2
 
 1. The master stops renewing. For each other pod its lease runs out `leaseDurationMs` after that pod first
    saw the last renewal, which is up to `leaseRenewMs` after the renewal itself; until a new master leads,
-   writes to the partition fail with `UNAVAILABLE`.
+   writes and index changes of the partition fail with `UNAVAILABLE`. **Reads go on:** a replica that had caught up
+   answers them, also those with `MASTER`, the default. Such an answer may miss the last writes, and nothing
+   in it says so. The replica stays ready for this.
 2. A replica whose last verdict "in sync" names the **last renewal** of the lease takes it once it has run out.
    Only such a replica may, so no `ALL`-acknowledged write is lost. The verdict may be of any age, so it keeps
    this right while it waits for the lease of a dead master to run out. An `ALL` write that still waits for a
@@ -1051,8 +1054,9 @@ What happens when a master pod dies (chart defaults: lease 10 s, renewed every 2
      replica has such a verdict, see "Master dies while no replica is in sync" below.
    - A replica that follows a master of an **older version**, which names no renewal, never takes over
      automatically.
-3. The generation rises with reason `failover`. The other pods follow the new master. A replica whose
-   data ends at or before the new master's applied point **resumes from its log without a full sync**.
+3. The generation rises with reason `failover`. The other pods follow the new master, and reads go to it as
+   soon as it leads. A replica whose data ends at or before the new master's applied point **resumes from its
+   log without a full sync**.
    A replica **ahead** of it (entries the new master never got, which were not `ALL`-acknowledged) or
    one from an older history does a **full sync** and is not ready until it ends; `REPLICA_OK` reads on
    it get `UNAVAILABLE` and `ALL` writes fail with `NOT_ENOUGH_REPLICAS` until `minInsyncReplicas`
@@ -1063,7 +1067,7 @@ What happens when a master pod dies (chart defaults: lease 10 s, renewed every 2
    over: that takes another pod that was in sync.
 4. The replacement pod does a full sync (or resumes from its local snapshot).
 5. Routing pods find the new master by trying the partition's pods and retry once after
-   `forwardRetryMs`. Clients that retry on `UNAVAILABLE` see only a pause.
+   `forwardRetryMs`. For clients that retry on `UNAVAILABLE`, writes see only a pause.
 
 Plan for `leaseDurationMs` plus twice `leaseRenewMs` (14 s with the defaults): one interval until the last renewal
 is seen, one until the next look at the lease. Measured times for a master that is killed, deleted or drained:
@@ -1089,7 +1093,8 @@ Other cases:
   `waitingForEligibleReplica`. After `orphanRestoreMs` (60 s, never below `leaseDurationMs`) a pod that
   holds data leads: with local snapshots, the first pod that restarted from one; with the S3 sink, a pod
   that restores from S3 and discards its own data. Generation rises with reason `restore`. Without
-  either, the partition stays down until pods are restarted.
+  either, the partition takes no writes until pods are restarted. Replicas that were in sync when they lost the master
+  answer reads until a pod leads or they must replace their data.
 - **All pods of a partition are killed, or the only one with `replicas: 1` crashes:** a pod that starts cannot know when
   the last renewal was, so it waits a whole `leaseDurationMs` from its first look until the lease has run out for
   it. Only then `orphanRestoreMs` begins, or the `leaseDurationMs` before a restore from S3. Until a pod leads
@@ -1122,7 +1127,10 @@ Other cases:
   `recovery from a local snapshot: marking it in the lease timed out` and stays master; the generation may not rise.
 - **Network partition:** a master cut off from the API loses writes after the lease duration; a master
   cut off from its replicas keeps accepting `LEADER` writes (and `ALL` writes fail with
-  `NOT_ENOUGH_REPLICAS` once they are out of sync).
+  `NOT_ENOUGH_REPLICAS` once they are out of sync). A replica cut off from a master that lives answers no reads and
+  is not ready after about one lease duration.
+- **A pod is silent** (its node is gone, or the network drops its packets): the other pods ping it, notice it after about
+  5 s and send reads elsewhere. A write that was on its way to it then fails and may have been applied.
 
 ## Local snapshots (persistent volumes)
 
@@ -1340,7 +1348,8 @@ and before that the warning that a partition is nearly full, in the log of its m
 `masterLsn - lastUploadedLsn` growing or `uploadErrors` increasing (S3 sink); `restoring`
 staying true; pods not ready. Most of these are [metrics](#metrics) too. The health service is the standard
 `grpc.health.v1.Health`: the overall status is `SERVING` only when the node is not loading its snapshot, not
-restoring, and is the master or an in-sync replica (the readiness probe), while `rations.v1.Replication` is
+restoring, and is the master, an in-sync replica, or a replica that was in sync when it lost its master (the
+readiness probe), while `rations.v1.Replication` is
 `SERVING` whenever the process answers, also during a load or a restore (the liveness and startup probe).
 
 ## Metrics
@@ -1445,6 +1454,11 @@ To load them:
     it refuses new data first. Another full partition still makes the cluster grow, if it is about as full (at most a tenth of
     the guard's threshold less). A less full one waits.
 - **No global snapshots across partitions.**
+- **Reads may miss the last writes while a partition has no master**, because a replica answers them. Nothing in the
+  answer says so; the [generation](#a-cache-not-a-database-generations) rises when the new master leads.
+- **A call that a client sent to a pod which then falls silent can end at the client's time limit.** The pods notice a
+  silent pod among themselves, but the client's own connection to it only breaks later, and one deadline covers
+  all tries of a call. A pod that dies or closes its connections is not affected: the client tries another one at once.
 - **One region** per cluster.
 - **Metrics are only sent, not served:** a pod has no endpoint that Prometheus could scrape (see
   [Metrics](#metrics)).

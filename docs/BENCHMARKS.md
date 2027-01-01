@@ -343,7 +343,10 @@ S3), one pod on each worker, with 10,000 records of 500 bytes. Seconds from the 
 - **Some calls still fail after the first good one.** The last failed call ended at most 13.35 s after a kill, 2.15 s
   after a delete and 2.75 s after a drain.
 - A write and a read start every 50 ms, each on a new connection to one address in front of all ready pods, without
-  a retry and with a limit of 2 s. Reads ask the master.
+  a retry and with a limit of 2 s. Reads use the default read preference.
+- **The read times are those of a build in which only a master answers such reads.** In this version a replica answers them
+  while no master leads (`OPERATIONS.md`, "Failover"), so they do not apply to it. The write times do. Run the command
+  again for read times of this version.
 
 ### Replaying the log against the writes of a master
 

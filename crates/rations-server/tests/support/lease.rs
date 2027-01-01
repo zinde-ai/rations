@@ -270,10 +270,11 @@ impl Pod {
         pod
     }
 
-    /// Looks at the lease now and then every `renew`: a master renews it at once.
+    /// Looks at the lease now and then every `renew`: a master renews it at once. An election before
+    /// it ends first: its last look could otherwise set the master back to an older renewal.
     pub fn elect(&mut self, renew: Duration) {
-        self.stop_election();
-        self.election = Some(tokio::spawn(run_election(
+        let before = self.election.take();
+        let election = run_election(
             Arc::clone(&self.node),
             Arc::clone(&self.link) as _,
             self.holder.clone(),
@@ -282,7 +283,24 @@ impl Pod {
                 renew_interval: renew,
                 orphan_restore_after: Duration::from_secs(3600),
             },
-        )));
+        );
+        if let Some(before) = &before {
+            before.abort();
+        }
+        self.election = Some(tokio::spawn(async move {
+            if let Some(before) = before {
+                let _ = before.await;
+            }
+            election.await;
+        }));
+    }
+
+    /// Stops the election. When this returns, no look at the lease is under way.
+    pub async fn end_election(&mut self) {
+        if let Some(election) = self.election.take() {
+            election.abort();
+            let _ = election.await;
+        }
     }
 
     pub fn stop_election(&mut self) {

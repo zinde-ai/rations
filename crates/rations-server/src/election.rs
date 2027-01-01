@@ -709,6 +709,7 @@ async fn tick(
             // renewal, and no more will come. So it may restore like any pod that is not eligible.
             node.eligible.store(false, Ordering::Release);
         }
+        node.watch_orphan(&lease, started);
         if let (Some(_), Some(renewal)) = (&lease.holder, &lease.renewal) {
             node.see_renewal(lease.term, renewal);
         }
@@ -1162,7 +1163,7 @@ impl Node {
         // A new master's replicas get all it holds, or it has just replaced its data.
         self.ahead_of_log.store(false, Ordering::Release);
         self.eligible.store(true, Ordering::Release);
-        self.synced.store(false, Ordering::Release);
+        self.unfit();
         self.applied_lsn.store(0, Ordering::Release);
         self.follow.send_replace(None);
         self.log_notify.notify_waiters();
@@ -1192,7 +1193,7 @@ impl Node {
                 // Its log is the numbering of its own term: that is how far its data goes.
                 self.applied_lsn
                     .store(self.db.latest_lsn(), Ordering::Release);
-                self.synced.store(false, Ordering::Release);
+                self.unfit();
                 // Its data may hold entries the new master never had: not eligible until it
                 // has resynced.
                 self.eligible.store(false, Ordering::Release);

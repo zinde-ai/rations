@@ -170,7 +170,8 @@ pub(crate) fn partition_of(route: &Route, key: &[u8]) -> Result<u32, Reply> {
     Ok(route.partition_of(key))
 }
 
-/// Runs a command on `partition`'s master: here, or forwarded there.
+/// Runs a command on `partition`'s master: here, or forwarded there. A read is answered by a replica
+/// that had caught up if the partition has no master ([`Router::read`](crate::Router)).
 pub(crate) async fn route_to(
     node: &Arc<Node>,
     route: &Route,
@@ -180,7 +181,7 @@ pub(crate) async fn route_to(
 ) -> Reply {
     let writes = access.writes();
     let Some(router) = node.router.as_ref() else {
-        return local(node, args, access)
+        return local(node, args, access, false)
             .await
             .unwrap_or_else(|status| status_reply(&status, writes));
     };
@@ -200,7 +201,7 @@ pub(crate) async fn route_to(
             };
             // Only a partition that may be giving slots away needs to know which keys were read.
             let read = (!writes && !all && route.has_waiting()).then(|| args.clone());
-            let reply = local(node, args, access).await?;
+            let reply = local(node, args, access, false).await?;
             if !writes {
                 let keys: Option<Vec<&str>> = read.as_ref().map(|args| {
                     let keys = command_keys(args).into_iter();
@@ -217,18 +218,24 @@ pub(crate) async fn route_to(
     // Kept to rebuild the reply's shape when it comes back.
     let command = (args.len() == 4).then(|| args.clone());
     let message = pb::ForwardRequest { args };
-    let reply = router
-        .call(route, partition, Target::Master, !writes, |channel| {
-            let mut forward = Request::new(message.clone());
-            route.mark(&mut forward);
-            async move {
-                pb::internal_client::InternalClient::new(channel)
-                    .max_decoding_message_size(crate::router::MAX_INTERNAL_MESSAGE_BYTES)
-                    .forward(forward)
-                    .await
-            }
-        })
-        .await;
+    let forward = |channel, no_master| {
+        let mut forward = Request::new(message.clone());
+        route.mark_read(&mut forward, no_master);
+        async move {
+            pb::internal_client::InternalClient::new(channel)
+                .max_decoding_message_size(crate::router::MAX_INTERNAL_MESSAGE_BYTES)
+                .forward(forward)
+                .await
+        }
+    };
+    let reply = if writes {
+        let write = |channel| forward(channel, false);
+        router
+            .call(route, partition, Target::Master, false, write)
+            .await
+    } else {
+        router.read(route, partition, forward).await
+    };
     match reply {
         Ok(reply) => {
             let reply = from_proto(reply.into_inner());
@@ -399,16 +406,17 @@ pub(crate) fn status_reply(status: &Status, writes: bool) -> Reply {
     }
 }
 
-/// Runs a command on this node's database: writes only on a master, with the node's acks.
+/// Runs a command on this node's database: writes only on a master, with the node's acks. Reads too,
+/// as a replica may be behind, unless it answers in place of the master (`replica_ok`,
+/// [`Node::stand_in`]).
 pub(crate) async fn local(
     node: &Arc<Node>,
     args: Vec<Vec<u8>>,
     access: Access,
+    replica_ok: bool,
 ) -> Result<Reply, Status> {
     if !access.writes() {
-        // The master only: a replica may be behind, and the router sends reads here for the
-        // master (`Target::Master`).
-        node.check_read(false)?;
+        node.check_read(replica_ok)?;
         let db = Arc::clone(node);
         // `_KEYS` takes no index lock, so it answers during an index change.
         let unlocked = args
@@ -418,7 +426,7 @@ pub(crate) async fn local(
         if unlocked {
             return blocking(read).await;
         }
-        let ask_again = |node: &Node| node.check_read(false);
+        let ask_again = move |node: &Node| node.check_read(replica_ok);
         return blocking_indexed(node, ask_again, read).await;
     }
     let _writing = node.check_writable()?;
@@ -1980,7 +1988,8 @@ mod tests {
         let altering = node.index_lock.write();
         let args = ["HSET", "waited", "a", "1"].map(|s| s.as_bytes().to_vec());
         let writer = Arc::clone(&node);
-        let write = runtime.spawn(async move { local(&writer, args.into(), Access::Add).await });
+        let write =
+            runtime.spawn(async move { local(&writer, args.into(), Access::Add, false).await });
         // The write is admitted and queued, and waits for the lock in its round.
         let start = std::time::Instant::now();
         while node.writing.load(std::sync::atomic::Ordering::Acquire) == 0 {
@@ -2298,11 +2307,11 @@ mod tests {
         let args = |line: &str| -> Vec<Vec<u8>> {
             line.split(' ').map(|s| s.as_bytes().to_vec()).collect()
         };
-        let read = local(&replica, args("HGET k f"), Access::Read)
+        let read = local(&replica, args("HGET k f"), Access::Read, false)
             .await
             .unwrap_err();
         assert_eq!(read.code(), tonic::Code::FailedPrecondition);
-        let write = local(&replica, args("HSET k f v"), Access::Add)
+        let write = local(&replica, args("HSET k f v"), Access::Add, false)
             .await
             .unwrap_err();
         assert_eq!(write.code(), tonic::Code::FailedPrecondition);

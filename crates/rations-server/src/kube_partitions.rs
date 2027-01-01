@@ -86,8 +86,8 @@ const QUIET: Duration = Duration::from_secs(10);
 /// How long the uninstall waits before it looks again.
 const PAUSE: Duration = Duration::from_secs(1);
 
-/// After so long without a ready pod nobody has the keys. For less, a replica that has them all may
-/// just be about to lead: it is not ready while its master is gone.
+/// After so long without a ready pod nobody has the keys. For less, a pod that has them all may just
+/// not be ready, such as a master that could not renew its lease for a moment.
 const NOBODY: Duration = Duration::from_secs(60);
 
 /// Asks for the status of the cluster; `None`: no answer.

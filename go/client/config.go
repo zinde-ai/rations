@@ -9,12 +9,14 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 
 	"github.com/zinde-ai/rations/go/client/pb"
@@ -117,7 +119,7 @@ const (
 	// kindIdempotent is a write that gives the same result when done twice: tried again.
 	kindIdempotent
 	// kindOnce is a write that would count twice (or a cursor read, which moves the cursor): not
-	// tried again once a pod may have started it (see retryNotStarted).
+	// tried again once a pod may have started it (see retry).
 	kindOnce
 )
 
@@ -204,22 +206,69 @@ func (c config) serviceConfig() (string, error) {
 // top of the proto file).
 const notStartedKey = "rations-not-started"
 
-// retryNotStarted tries a call that must not run twice again when the pod says that it did not start
-// it, with the tries and waits of the retry policy. The other calls gRPC itself tries again.
-func (c config) retryNotStarted(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+// tries is what gRPC reports about the tries of one call (countTries).
+type tries struct {
+	begun atomic.Int32
+	// answered says that the answer of the last try had begun.
+	answered atomic.Bool
+}
+
+// triesKey finds the tries of a call in its context.
+type triesKey struct{}
+
+// countTries fills in the tries of each call.
+type countTries struct{}
+
+func (countTries) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context   { return ctx }
+func (countTries) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context { return ctx }
+func (countTries) HandleConn(context.Context, stats.ConnStats)                       {}
+
+func (countTries) HandleRPC(ctx context.Context, event stats.RPCStats) {
+	t, ok := ctx.Value(triesKey{}).(*tries)
+	if !ok {
+		return
+	}
+	switch event := event.(type) {
+	case *stats.Begin:
+		// One that gRPC repeats by itself never reached a pod.
+		if !event.IsTransparentRetryAttempt {
+			t.begun.Add(1)
+		}
+		t.answered.Store(false)
+	case *stats.InHeader:
+		t.answered.Store(true)
+	}
+}
+
+// retry tries a call again where the retry policy of gRPC does not, with its number of tries and its
+// waits:
+//   - a call that may be repeated, when its pod dies after the answer has begun. gRPC leaves that to
+//     the caller. From then on every further try is made here.
+//   - a call that must not run twice, when the pod says that it did not start it.
+func (c config) retry(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 	once := methodKinds[strings.TrimPrefix(method, "/"+serviceName+"/")] == kindOnce
 	if add, ok := req.(*pb.SuggestAddRequest); ok {
-		once = add.GetIncr()
+		once = once || add.GetIncr()
 	}
-	if !once {
-		return invoke(ctx, method, req, reply, conn, opts...)
-	}
+	made := &tries{}
+	ctx = context.WithValue(ctx, triesKey{}, made)
+	opts = slices.Clone(opts)
 	wait := c.initialBackoff
-	for try := 1; ; try++ {
+	for first := true; ; first = false {
 		var trailer metadata.MD
 		err := invoke(ctx, method, req, reply, conn, append(slices.Clone(opts), grpc.Trailer(&trailer))...)
-		if !hasCode(err, codes.Unavailable) || len(trailer.Get(notStartedKey)) == 0 || try >= c.maxAttempts {
+		if !hasCode(err, codes.Unavailable) || int(made.begun.Load()) >= c.maxAttempts {
 			return err
+		}
+		if once && len(trailer.Get(notStartedKey)) == 0 {
+			return err
+		}
+		if !once && first {
+			if !made.answered.Load() {
+				return err
+			}
+			// gRPC tries nothing again that it did not keep.
+			opts = append(opts, grpc.MaxRetryRPCBufferSize(0))
 		}
 		// Shortened by up to half at random, so that clients do not all come back at once.
 		timer := time.NewTimer(wait/2 + rand.N(wait/2+1))

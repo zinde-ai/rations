@@ -32,6 +32,8 @@ pub fn renewal_of(pod: &Pod) -> String {
 
 /// Has the master `pod` renew its lease once, and returns the name of the renewal.
 pub async fn renew(pod: &mut Pod, looks: std::time::Duration) -> String {
+    // Its last look may renew the lease too.
+    pod.end_election().await;
     let before = renewal_of(pod);
     pod.elect(looks);
     wait_until("a renewal", || renewal_of(pod) != before).await;
