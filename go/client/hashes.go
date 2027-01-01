@@ -156,7 +156,7 @@ func (c *Client) hashSetPart(ctx context.Context, entries []HashEntry, report *H
 		ctx, cancel := c.context(ctx)
 		defer cancel()
 		var err error
-		// gRPC tries a call again only if it kept the whole request, by default at most 256 KiB.
+		// gRPC sends a request that no pod took to another one only if it kept it, by default at most 256 KiB.
 		reply, err = c.rpc.HashSetMany(ctx, request, grpc.MaxRetryRPCBufferSize(manyBytes+1<<20))
 		if err != nil {
 			return err

@@ -3,6 +3,19 @@
 use std::time::Duration;
 
 /// How often a failed call is tried again, and how long it waits between tries.
+///
+/// The default is 20 tries, with a first wait of 50 ms that doubles up to 500 ms. Each wait is shortened by
+/// up to half at random, so they add up to 4 to 8 seconds, longer than a failover takes. The
+/// [timeout](ClientConfig::timeout) of the call still covers all of it. Set fewer tries for a quick error:
+///
+/// ```
+/// use rations_client::{ClientConfig, RetryPolicy};
+///
+/// // At most 0.35 seconds of waiting between the tries.
+/// let retry = RetryPolicy { max_attempts: 4, ..RetryPolicy::default() };
+/// let config = ClientConfig::new(["rations-headless.default.svc:50051"]).retry(retry);
+/// assert_eq!(config.retry.max_attempts, 4);
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetryPolicy {
     /// The most tries of one call, the first included (1 means no retry).
@@ -16,9 +29,9 @@ pub struct RetryPolicy {
 impl Default for RetryPolicy {
     fn default() -> RetryPolicy {
         RetryPolicy {
-            max_attempts: 4,
+            max_attempts: 20,
             base_delay: Duration::from_millis(50),
-            max_delay: Duration::from_secs(2),
+            max_delay: Duration::from_millis(500),
         }
     }
 }

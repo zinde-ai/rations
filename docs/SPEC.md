@@ -1123,6 +1123,15 @@ themselves, and a pod that dies meanwhile loses nothing.
   fence old masters. Only a replica that was in sync at the last renewal may take over, so no
   `ALL`-acknowledged write is lost by a failover. A master that cannot renew stops accepting writes. Clients follow a new master
   within about one lease period and a renew interval; in-flight writes fail `UNAVAILABLE` and can be retried.
+- **Both clients try long enough for a failover.** By default they try a read or a repeatable write up to 20 times after
+  `UNAVAILABLE`. The first wait is 50 ms, each further one is twice as long up to 500 ms, and each is shortened by up to half at
+  random, so the waits add up to at least 4 s. With the default lease such a write then takes longer during a failover and does not fail.
+  - One deadline, 10 s by default, covers all tries. When it passes the call ends in `DEADLINE_EXCEEDED`, and the text
+    also says why the last failed try failed.
+  - A call that must not run twice is sent again only if the request certainly never left, or if the pod says that
+    it did not start the call. So it can fail during a failover.
+  - An app can set the number of tries, and 1 means no retry. The Go client takes 1 to 100.
+  - In the Go client an interceptor of the app runs once for each call, not for each try.
 - **A failed call answers the code of what went wrong,** whatever its keys, fields, values and names say: the code is
   decided where the error is made, by the word for its kind that pods put before a reply's text, or else by the fixed
   parts of the message alone. A connection between pods that breaks during a

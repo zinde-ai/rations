@@ -21,11 +21,13 @@ _, err = c.HashSet(ctx, "item:1", client.Field{Name: "title", Value: []byte("red
 - **Balancing.** The client keeps a connection to every pod the name resolves to and spreads calls
   over them (gRPC `round_robin`). Any pod answers any call. The name is resolved again every
   30 seconds (`WithResolveInterval`), so pods that came and went are found.
-- **Retries.** A call that failed with `UNAVAILABLE` is tried again (up to `WithMaxAttempts`, 4 by
-  default) when that is safe: reads and writes that give the same result when repeated. A write
+- **Retries.** A call that failed with `UNAVAILABLE` is tried again (at most `WithMaxAttempts` tries, 20 by
+  default) when that is safe: reads and writes that give the same result when repeated. The tries go on for at least
+  4 seconds, so during a failover these calls only take longer. A write
   that would count twice (`HashIncrement`, `HashSetIfAbsent`, `CreateIndex`, ...) is not repeated once it may have
-  reached a pod. See the package documentation.
-- **Timeouts.** Every call gets `WithTimeout` (10 seconds) unless its context has a deadline.
+  reached a pod, so it can fail then. See the package documentation.
+- **Timeouts.** Every call gets `WithTimeout` (10 seconds) unless its context has a deadline. If the cluster stays
+  down, the error comes after up to that time. For a quick error set fewer tries, such as `WithMaxAttempts(4)`.
 
 ## Development
 

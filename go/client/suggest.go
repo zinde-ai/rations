@@ -3,8 +3,6 @@ package client
 import (
 	"context"
 
-	"google.golang.org/grpc"
-
 	"github.com/zinde-ai/rations/go/client/pb"
 )
 
@@ -15,12 +13,7 @@ import (
 func (c *Client) SuggestAdd(ctx context.Context, dict, text string, score float64, incr bool, payload []byte) (int64, error) {
 	ctx, cancel := c.context(ctx)
 	defer cancel()
-	var opts []grpc.CallOption
-	if incr {
-		// gRPC tries a call again only if it kept the request: with no room it never sends it twice.
-		opts = append(opts, grpc.MaxRetryRPCBufferSize(0))
-	}
-	reply, err := c.rpc.SuggestAdd(ctx, &pb.SuggestAddRequest{Dict: dict, Text: text, Score: score, Incr: incr, Payload: payload}, opts...)
+	reply, err := c.rpc.SuggestAdd(ctx, &pb.SuggestAddRequest{Dict: dict, Text: text, Score: score, Incr: incr, Payload: payload})
 	if err != nil {
 		return 0, err
 	}
