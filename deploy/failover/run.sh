@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Measures how long a partition cannot be written and read when its master goes away, on a local `kind` cluster
 # of its own: one control-plane node, three workers and the chart with its defaults (1 partition, 3 pods), one pod
-# per worker. Each round breaks the master in three ways while a probe writes and reads (`records outage`):
+# per worker. Each round breaks the master in four ways while a probe writes and reads (`records outage`):
 #
 #   kill    SIGKILL to the server process; the container restarts in the same pod
 #   delete  `kubectl delete pod`, with the grace period of the pod
 #   drain   `kubectl drain` of the node of the master; `kubectl uncordon` once there is a new master
+#   freeze  `docker pause` for the node of the master: the pod goes silent and closes no connection. Once there is a
+#           new master and some more seconds have passed, `docker unpause`; the old master must come back as a replica
 #
 # It prints a line per failure, and last a table with the lowest, median and highest time of each case until the
 # first good write and the first good read.
@@ -52,13 +54,15 @@ NS=rations-failover
 RELEASE=rations
 REPLICAS=3
 NODE_PORT=30051
-CASES="kill delete drain"
+CASES="kill delete drain freeze"
 TIMEOUT_READY=240 # seconds until the new cluster is whole
 TIMEOUT_MASTER=120 # until there is a new master
+FROZEN_AFTER=5 # how long the node stays paused once there is a new master
 TIMEOUT_WHOLE=400 # until the cluster is whole again: a container that was killed often waits up to 300 s
 
 started_cluster=0
 probe=""
+paused="" # the node that is paused now
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/rations-failover.XXXXXX")"
 # Not the user's own file: kind writes the new cluster into it.
 export KUBECONFIG="$tmp/kubeconfig"
@@ -81,6 +85,7 @@ cleanup() {
   local status=$?
   trap - ERR
   if [ -n "$probe" ]; then kill "$probe" 2>/dev/null || true; fi
+  if [ -n "$paused" ]; then docker unpause "$paused" >/dev/null 2>&1 || true; fi
   if [ "$started_cluster" = 1 ] && [ "${KEEP_CLUSTER:-0}" = 1 ]; then
     echo "left: the kind cluster $CLUSTER; KUBECONFIG=$KUBECONFIG" >&2
     exit "$status"
@@ -240,6 +245,15 @@ break_master() { # case, master, its node, generation
       wait_for "$TIMEOUT_MASTER" "there is a new master after the drain" leads "$4" 0
       k uncordon "$3" >/dev/null
       ;;
+    freeze)
+      paused="$3"
+      echo now >&9
+      docker pause "$3" >/dev/null
+      wait_for "$TIMEOUT_MASTER" "there is a new master while the node is paused" leads "$4" 0
+      sleep "$FROZEN_AFTER"
+      docker unpause "$3" >/dev/null
+      paused=""
+      ;;
   esac
 }
 
@@ -262,6 +276,8 @@ measure() { # case, run
 
   break_master "$1" "$master" "$node" "$generation"
   wait_for "$TIMEOUT_WHOLE" "all pods are ready and in sync, with a new master, after: $1" is_whole "$generation"
+  # Both replicas are in sync, so the old master is one of them unless it leads again.
+  [ "$1" != freeze ] || [ "${answer%% *}" != "$master" ] || fail "freeze, run $2: $master leads again"
   exec 9>&-
   wait "$probe" || fail "$1, run $2: $(cat "$tmp/probe.err")"
   probe=""

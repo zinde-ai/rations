@@ -20,13 +20,19 @@
 //! (`PING_AFTER`), so the calls to such a pod end after a few seconds. The reads after that wait for it
 //! only if it gives a sign of life at once (`PATIENCE`).
 //!
+//! A call for the master, such as a write, that has no answer after that time makes the router ask the
+//! pod for a sign of life. Without one the pod counts as silent. The call on its way is left alone: it
+//! fails with its connection, and no other pod gets it. Later ones go to the other pods of the
+//! partition first (one that is not the master refuses them), and to the silent one only once it has
+//! given a sign of life.
+//!
 //! A connection that breaks mid-call (`UNKNOWN` or `CANCELLED`) counts as an unreachable pod
 //! for reads and idempotent calls, but not for writes: the master may have applied the write,
 //! so the client gets the error and decides.
 //!
 //! A call that finds no pod willing is tried once more after a short wait
 //! ([`RouterConfig::retry_delay`]), which is how a write sent just after a master died still
-//! lands when a replica takes over within that time; a longer failover (up to one lease
+//! lands when a replica takes over within that time; a longer failover (about one lease
 //! period) ends in `UNAVAILABLE` and the client retries.
 //!
 //! The table can be replaced while calls run ([`Router::set_table`]): a call that has started uses
@@ -47,7 +53,7 @@ use std::time::{Duration, Instant};
 use futures::stream::{FuturesUnordered, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use rations_proto::NOT_STARTED;
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Status};
 use tonic_health::pb::health_client::HealthClient;
@@ -77,7 +83,8 @@ pub(crate) const PING_AFTER: Duration = Duration::from_secs(2);
 pub(crate) const PING_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long a read waits for a sign of life from a pod that could not be reached, before the others
-/// are asked too.
+/// are asked too. Also how long a call for the master has no answer before its pod is asked for a sign
+/// of life, and how long the pod then has to give one.
 const PATIENCE: Duration = Duration::from_millis(500);
 
 /// How long after a health check whose connection broke the next one is sent: that connection is gone
@@ -245,6 +252,84 @@ struct Peer {
     channel: Channel,
     /// Whether the connection to it failed at the last read that [`Router::read`] sent there.
     broken: Arc<AtomicBool>,
+    /// What [`Router::call`] knows of its silence.
+    silence: Arc<Silence>,
+}
+
+/// Whether a pod is silent, for the calls that are for the master.
+#[derive(Debug, Default)]
+struct Silence {
+    /// It gave no sign of life at the last check, and none since.
+    silent: AtomicBool,
+    /// Tells the result of the check under way. There is only one at a time, so the last result is that
+    /// of the newest check.
+    check: Mutex<Option<watch::Receiver<Option<bool>>>>,
+}
+
+impl Peer {
+    fn is_silent(&self) -> bool {
+        self.silence.silent.load(Ordering::Relaxed)
+    }
+
+    /// Asks the pod for a sign of life, or joins the check under way, and notes the result. The check
+    /// goes on when nobody waits for it.
+    fn check(&self) -> impl Future<Output = bool> {
+        let start = || {
+            let (tell, told) = watch::channel(None);
+            let (channel, silence) = (self.channel.clone(), Arc::clone(&self.silence));
+            tokio::spawn(async move {
+                let alive = is_alive(channel).await;
+                let mut check = silence.check.lock();
+                silence.silent.store(!alive, Ordering::Relaxed);
+                *check = None;
+                tell.send_replace(Some(alive));
+            });
+            told
+        };
+        let mut told = self.silence.check.lock().get_or_insert_with(start).clone();
+        async move {
+            let alive = told.wait_for(Option::is_some).await;
+            alive.is_ok_and(|alive| *alive == Some(true))
+        }
+    }
+
+    /// Waits for the `answer` of this pod to a call for the master. If it takes long, or the caller
+    /// gives up before, the pod is asked for a sign of life meanwhile.
+    async fn watched<T>(
+        &self,
+        answer: impl Future<Output = Result<T, Status>>,
+    ) -> Result<T, Status> {
+        let mut unanswered = Unanswered(Some(self));
+        let mut answer = std::pin::pin!(answer);
+        let answer = match tokio::time::timeout(PATIENCE, &mut answer).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                drop(unanswered.0.take().map(Self::check));
+                answer.await
+            }
+        };
+        unanswered.0 = None;
+        let from_the_pod = |status: &Status| {
+            !is_broken(status) && crate::commands::keys::code_of(status) != Code::DeadlineExceeded
+        };
+        if answer.as_ref().err().is_none_or(from_the_pod) {
+            self.silence.silent.store(false, Ordering::Relaxed);
+        }
+        answer
+    }
+}
+
+/// A call that its caller may give up before the pod has answered: then the pod is asked for a sign of
+/// life. Otherwise callers with little time would never find out that it is silent.
+struct Unanswered<'a>(Option<&'a Peer>);
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        // Without a runtime the process is ending.
+        if let (Some(peer), Ok(_)) = (self.0, tokio::runtime::Handle::try_current()) {
+            drop(peer.check());
+        }
+    }
 }
 
 impl Layout {
@@ -294,6 +379,7 @@ impl Layout {
                 channels.push(Peer {
                     channel: endpoint.connect_lazy(),
                     broken: Arc::default(),
+                    silence: Arc::default(),
                 });
             }
             peers.push(channels);
@@ -597,6 +683,9 @@ impl Router {
     /// `DEADLINE_EXCEEDED`. If no pod takes the call, it is tried once
     /// more after the retry delay, and the last error is returned.
     ///
+    /// A pod that is silent gets a master call only after the others, and after a sign of life
+    /// ([`Peer::check`]).
+    ///
     /// The pods are those of `route`, by which `call` must mark its request ([`Route::mark`]). If
     /// one refuses that table as too old, no other is asked, and `route` is stale from then on.
     pub(crate) async fn call<T, F, Fut>(
@@ -621,9 +710,20 @@ impl Router {
                 Target::Master => hint.load(Ordering::Relaxed),
                 Target::Any => self.rotor.fetch_add(1, Ordering::Relaxed),
             };
-            for step in 0..pods.len() {
-                let at = (start + step) % pods.len();
-                let answer = call(pods[at].channel.clone()).await;
+            let in_turn = (0..pods.len()).map(|step| (start + step) % pods.len());
+            let (silent, others): (Vec<usize>, Vec<usize>) =
+                in_turn.partition(|&at| target == Target::Master && pods[at].is_silent());
+            let silent = silent.into_iter().map(|at| (at, true));
+            for (at, silent) in others.into_iter().map(|at| (at, false)).chain(silent) {
+                if silent && !pods[at].check().await {
+                    last = Status::unavailable("a pod gives no sign of life");
+                    continue;
+                }
+                let answer = call(pods[at].channel.clone());
+                let answer = match target {
+                    Target::Master => pods[at].watched(answer).await,
+                    Target::Any => answer.await,
+                };
                 if let Some(stale) = answer.as_ref().err().and_then(|s| route.refused(s)) {
                     return Err(stale);
                 }
@@ -1086,6 +1186,132 @@ mod tests {
         assert!(start.elapsed() < PING_AFTER + PING_TIMEOUT * 2);
         assert_eq!(lost.code(), Code::Unknown, "{lost}");
         assert_eq!(sent.load(Ordering::SeqCst), 1);
+    }
+
+    /// A pod whose health service takes writes too: checks of the service [`WRITE`]. While it is not
+    /// `well` it answers nothing, and keeps its connections.
+    #[derive(Clone)]
+    struct Scripted {
+        master: bool,
+        /// How long a write takes.
+        takes: Duration,
+        well: watch::Sender<bool>,
+        writes: Arc<AtomicUsize>,
+    }
+
+    const WRITE: &str = "write";
+
+    #[tonic::async_trait]
+    impl Health for Scripted {
+        type WatchStream = tonic::codegen::BoxStream<HealthCheckResponse>;
+
+        async fn check(
+            &self,
+            request: tonic::Request<HealthCheckRequest>,
+        ) -> Result<tonic::Response<HealthCheckResponse>, Status> {
+            let is_write = request.into_inner().service == WRITE;
+            if is_write {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+            }
+            let _ = self.well.subscribe().wait_for(|&well| well).await;
+            if is_write && !self.master {
+                return Err(Status::failed_precondition("a replica"));
+            }
+            if is_write {
+                tokio::time::sleep(self.takes).await;
+            }
+            Ok(tonic::Response::new(HealthCheckResponse::default()))
+        }
+
+        async fn watch(
+            &self,
+            _: tonic::Request<HealthCheckRequest>,
+        ) -> Result<tonic::Response<Self::WatchStream>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+    }
+
+    impl Scripted {
+        /// A router to a master whose writes take that long, and to a replica.
+        async fn pair(takes: Duration) -> (Router, [Self; 2]) {
+            let pods = [true, false].map(|master| Self {
+                master,
+                takes,
+                well: watch::Sender::new(true),
+                writes: Arc::default(),
+            });
+            let mut addresses = Vec::new();
+            for pod in &pods {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                addresses.push(listener.local_addr().unwrap().to_string());
+                let incoming = tonic::transport::server::TcpIncoming::from(listener);
+                let server =
+                    tonic::transport::Server::builder().add_service(HealthServer::new(pod.clone()));
+                tokio::spawn(server.serve_with_incoming(incoming));
+            }
+            let router = Router::new(RouterConfig::new(0, vec![addresses])).unwrap();
+            (router, pods)
+        }
+
+        fn writes(pods: &[Self; 2]) -> [usize; 2] {
+            pods.each_ref().map(|pod| pod.writes.load(Ordering::SeqCst))
+        }
+    }
+
+    async fn write(router: &Router) -> Result<(), Status> {
+        let write = |channel| async move {
+            let request = HealthCheckRequest {
+                service: WRITE.to_owned(),
+            };
+            HealthClient::new(channel).check(request).await.map(drop)
+        };
+        router
+            .call(&router.route(), 0, Target::Master, false, write)
+            .await
+    }
+
+    /// It waits for a replica, for example.
+    #[tokio::test]
+    async fn a_slow_master_keeps_its_writes() {
+        let (router, pods) = Scripted::pair(PATIENCE * 4).await;
+        let later = async {
+            // The check of the first one has ended.
+            tokio::time::sleep(PATIENCE * 3).await;
+            assert!(!router.layout().peers[0][0].is_silent());
+            write(&router).await
+        };
+        let (first, later) = tokio::join!(write(&router), later);
+        first.unwrap();
+        later.unwrap();
+        assert_eq!(Scripted::writes(&pods), [2, 0]);
+    }
+
+    #[tokio::test]
+    async fn a_master_that_is_back_gets_writes_again() {
+        let (router, pods) = Scripted::pair(Duration::ZERO).await;
+        write(&router).await.unwrap();
+        assert_eq!(Scripted::writes(&pods), [1, 0]);
+
+        pods[0].well.send_replace(false);
+        // Its caller gives up before the router would look.
+        let hangs = tokio::time::timeout(PATIENCE / 2, write(&router)).await;
+        assert!(hangs.is_err());
+        let start = Instant::now();
+        while !router.layout().peers[0][0].is_silent() {
+            assert!(start.elapsed() < PATIENCE * 4, "nobody noticed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let refused = write(&router).await.unwrap_err();
+        assert_eq!(refused.code(), Code::Unavailable);
+        // The replica was asked in both rounds, and the silent pod not at all.
+        assert_eq!(Scripted::writes(&pods), [2, 2]);
+
+        pods[0].well.send_replace(true);
+        write(&router).await.unwrap();
+        assert_eq!(Scripted::writes(&pods), [3, 3]);
+        // Now it is the first again.
+        write(&router).await.unwrap();
+        assert_eq!(Scripted::writes(&pods), [4, 3]);
     }
 
     /// The pod `0` is silent, `1` is a replica that stands in once its turn has come.

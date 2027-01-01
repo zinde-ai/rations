@@ -1034,7 +1034,19 @@ themselves, and a pod that dies meanwhile loses nothing.
   run out for it after a whole lease duration, which is never before the master, by its own clock, stopped writing. No
   other edit of the `Lease` counts as a renewal. The first look at a lease with a holder counts as one, so a pod
   that starts waits a whole lease duration. A lease that was released, or never held, is free at once. A master
-  that dies is replaced at the latest one lease duration and two renew intervals after its last renewal.
+  that dies is replaced at the latest one lease duration and one renew interval after its last renewal, plus the time
+  of the takeover itself. For that, a replica looks at the lease when it runs out by its own clock, if that is before
+  its next regular look, and never takes it before.
+  - **A lease lasts as long as its holder wrote** into it, whatever the pod that looks is set to. So pods with different
+    times can run side by side.
+- **Writes are back in under 3 s** after a master crashes, freezes or loses its node, with the default times and for
+  calls that reach a living pod, if a replica has the master's answer for its last renewal (see "The gap" below).
+- **One call to the Kubernetes API that hangs does not cost a master its lease**, if the renew interval is at most half of
+  the lease. An attempt to renew is given up after half of what the lease has left after a renew interval, 0.75 s by default,
+  and the next one begins at once. One that was given up never extends the time in which the master takes writes,
+  even if it is stored later. If the API stays away, the master refuses writes with `UNAVAILABLE` at the latest one
+  lease duration after its last renewal began. It takes them again once the API answers, unless another pod was first to
+  take the lease.
 - **Who is in sync.** The replica is less than `replica_lag_max` behind, has reported within that time, and
   has every entry that was acknowledged with `ALL`. One that was silent, or has just joined, is in sync again
   only once it has them; `ALL` writes already wait for it once it is within the limit, so that it catches up.
@@ -1093,6 +1105,13 @@ themselves, and a pod that dies meanwhile loses nothing.
   a while after that, a read first waits at most 0.5 s for a sign of life from the lost pod before the other pods are
   asked too. A write
   or another call that must not run twice is not sent again: it fails, and may have been applied.
+  - **Later writes leave a silent pod within about 1 s.** If a call for the master, such as a write, has no answer after 0.5 s, or its
+    caller gives up before, the pod that passed it on sends the target a health check. Without an answer within 0.5 s
+    the target is silent for it. That call is left alone. Later ones go to the other pods of the partition first, which refuse them
+    unless they lead, and to the silent pod only after a sign of life, for which each of them waits at most 0.5 s per round.
+    Any answer of the pod is one. If no pod takes the call, it is `UNAVAILABLE` and may be retried.
+  - A master that gives signs of life keeps a call that takes long, and later ones still go to it. Only one
+    health check of a pod runs at a time for this, so the newest one counts.
 - **Clean shutdown:** within the drain time the master also waits until every replica in sync was told that the
   master waits for it until the end of the window of its last renewal. If the time ends first, it releases the
   lease all the same.
@@ -1100,10 +1119,10 @@ themselves, and a pod that dies meanwhile loses nothing.
   at the latest at the end of the window, which every renewal moves. A write that a silent replica lacks then ends in
   `DEADLINE_EXCEEDED`, as does one whose master stepped down; it may still have been applied. A write that every
   replica in sync has is acknowledged, also after a clean shutdown released the lease.
-- Each partition elects its master with a Kubernetes **Lease** (10 s, renewed every 2 s). Terms
+- Each partition elects its master with a Kubernetes **Lease** (2 s, renewed every 0.5 s). Terms
   fence old masters. Only a replica that was in sync at the last renewal may take over, so no
   `ALL`-acknowledged write is lost by a failover. A master that cannot renew stops accepting writes. Clients follow a new master
-  within about one lease period; in-flight writes fail `UNAVAILABLE` and can be retried.
+  within about one lease period and a renew interval; in-flight writes fail `UNAVAILABLE` and can be retried.
 - **A failed call answers the code of what went wrong,** whatever its keys, fields, values and names say: the code is
   decided where the error is made, by the word for its kind that pods put before a reply's text, or else by the fixed
   parts of the message alone. A connection between pods that breaks during a

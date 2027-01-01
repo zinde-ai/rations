@@ -482,8 +482,8 @@ def main():
         expect(names[:2] == ["POD_NAME", "POD_NAMESPACE"], "pod vars come first")
         expect(len(names) == len(set(names)), "no duplicate env names")
         expect(plain["RATIONS_LISTEN"] == "0.0.0.0:50051", "listen")
-        expect(plain["RATIONS_LEASE_DURATION_MS"] == "10000", "lease duration")
-        expect(plain["RATIONS_LEASE_RENEW_MS"] == "2000", "lease renew")
+        expect(plain["RATIONS_LEASE_DURATION_MS"] == "2000", "lease duration")
+        expect(plain["RATIONS_LEASE_RENEW_MS"] == "500", "lease renew")
         expect(plain["RATIONS_ORPHAN_RESTORE_MS"] == "60000", "orphan restore")
         expect(plain["RATIONS_EXPIRY_TICK_MS"] == "100", "expiry tick")
 

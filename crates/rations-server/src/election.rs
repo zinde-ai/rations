@@ -10,7 +10,11 @@
 //!   messages carry the term, and a pod refuses a stream or a report of another term.
 //! * **A master that cannot renew stops writing.** A master accepts writes only until
 //!   `lease_duration` after the start of its last successful renewal, which is never later
-//!   than the lease's expiry as the other pods see it.
+//!   than the lease's expiry as the other pods see it. One attempt to renew is given up early
+//!   enough for another one in that time, and counts for nothing from then on, even if it is
+//!   stored later.
+//! * **A replica looks when the lease runs out**, by its own clock, and not only at its next
+//!   regular look: the elector tells how much time is left ([`LeaseState::expires_in`]).
 //! * **Who may campaign.** Only a pod that was in sync at its last contact with the master
 //!   (the master's verdict arrives with every progress report), or any pod while the
 //!   lease has never been held. A lease that was held, expired or released, is taken over only
@@ -129,6 +133,9 @@ pub struct LeaseState {
     pub change_lsn: u64,
     /// `true` if the holder's lease has run out (or there is no holder).
     pub expired: bool,
+    /// How long the lease still lasts by the clock of the pod that looked, if its holder does not
+    /// renew it again; `None` if it has run out (or there is no holder).
+    pub expires_in: Option<Duration>,
     /// Names the holder's last renewal: another value after each renewal in a term, and the same
     /// for every pod that reads the lease before the next one. Only compared for equality.
     /// `None` if there is none.
@@ -183,7 +190,9 @@ pub trait LeaderElector: Send + Sync + fmt::Debug {
 pub struct ElectionConfig {
     /// How long a lease lasts after its last renewal.
     pub lease_duration: Duration,
-    /// How often a pod renews, or looks for, the lease. Keep it well below the duration.
+    /// How often a pod renews, or looks for, the lease. Keep it well below the duration: up to half
+    /// of it, one call that hangs does not cost a master its lease. A replica also looks when the
+    /// lease runs out.
     pub renew_interval: Duration,
     /// How long a partition may stay without a master that any pod may take (its master died
     /// while no replica was in sync) before a pod that holds data restores the partition from
@@ -194,8 +203,8 @@ pub struct ElectionConfig {
 impl Default for ElectionConfig {
     fn default() -> Self {
         Self {
-            lease_duration: Duration::from_secs(10),
-            renew_interval: Duration::from_secs(2),
+            lease_duration: Duration::from_secs(2),
+            renew_interval: Duration::from_millis(500),
             orphan_restore_after: Duration::from_secs(60),
         }
     }
@@ -252,7 +261,13 @@ impl Record {
     }
 
     pub(crate) fn expired(&self) -> bool {
-        self.holder.is_none() || self.since_renew.is_none_or(|age| age > self.lease_duration)
+        self.expires_in().is_none()
+    }
+
+    /// How long the lease still lasts; `None` if it has run out.
+    fn expires_in(&self) -> Option<Duration> {
+        self.holder.as_ref()?;
+        self.lease_duration.checked_sub(self.since_renew?)
     }
 
     pub(crate) fn state(&self) -> LeaseState {
@@ -264,6 +279,7 @@ impl Record {
             change_unix_ms: self.change_unix_ms,
             change_lsn: self.change_lsn,
             expired: self.expired(),
+            expires_in: self.expires_in(),
             renewal: self.renewal.clone(),
         }
     }
@@ -533,9 +549,10 @@ pub(crate) struct Leader {
     pub(crate) addr: String,
 }
 
-/// Drives `node` with `elector` for as long as the future runs: every `renew_interval` it
-/// renews the lease (as master) or tries to take it (as an eligible replica), becomes
-/// master or replica as the lease says, and tells the replica side where the master is.
+/// Drives `node` with `elector` for as long as the future runs: every `renew_interval` (and, as
+/// a replica, also when the lease runs out) it renews the lease (as master) or tries to take
+/// it (as an eligible replica), becomes master or replica as the lease says, and tells the
+/// replica side where the master is.
 /// The node should be made with [`Node::elected`]; run [`follow_master`](crate::follow_master)
 /// next to it. Failed attempts are logged and retried; a master that cannot renew is
 /// fenced by its own clock.
@@ -549,9 +566,25 @@ pub async fn run_election(
     let lease = u64::try_from(config.lease_duration.as_nanos()).unwrap_or(u64::MAX);
     node.lease_nanos.store(lease, Ordering::Relaxed);
     loop {
+        let started = Instant::now();
+        state.answered = None;
         tick(&node, elector.as_ref(), &me, &config, &mut state).await;
-        tokio::time::sleep(config.renew_interval).await;
+        // The time of an attempt without an answer, or of a promotion, does not come on top.
+        let regular = state.answered.unwrap_or(started) + config.renew_interval;
+        let next = match state.runs_out {
+            Some(at) if at > Instant::now() && !node.is_master() => at.min(regular),
+            _ => regular,
+        };
+        tokio::time::sleep_until(next.into()).await;
     }
+}
+
+/// How long one attempt may take. A master that gives up a call that hangs still has as much time
+/// for another one before its write window closes: the window runs from the start of the last
+/// renewal, and a renew interval of it has passed. If the interval is above half of the lease, there
+/// is no room for two, and one gets a quarter of the lease.
+fn attempt_time(config: &ElectionConfig) -> Duration {
+    mark_time(config).max(config.lease_duration / 4)
 }
 
 /// What the election loop remembers between attempts.
@@ -563,6 +596,10 @@ struct TickState {
     /// Since when this node has seen the lease of a held partition expired, without a
     /// pod taking it.
     expired_since: Option<Instant>,
+    /// When the elector answered the last attempt; `None` if that failed or was given up.
+    answered: Option<Instant>,
+    /// When the lease runs out for this node, as far as it knows. Kept when an attempt fails.
+    runs_out: Option<Instant>,
 }
 
 async fn tick(
@@ -617,7 +654,7 @@ async fn tick(
     } else {
         Intent::Initial
     };
-    let attempt = tokio::time::timeout(config.lease_duration, elector.try_lead(me, intent)).await;
+    let attempt = tokio::time::timeout(attempt_time(config), elector.try_lead(me, intent)).await;
     let lease = match attempt {
         Ok(Ok(lease)) => lease,
         Ok(Err(e)) => {
@@ -629,6 +666,12 @@ async fn tick(
             return;
         }
     };
+    let answered = Instant::now();
+    state.answered = Some(answered);
+    // The lease lasts up to and including that time.
+    state.runs_out = lease
+        .expires_in
+        .map(|left| answered + left + Duration::from_millis(1));
     // Before any role change, so the first response of a new master carries the new
     // generation.
     node.observe_lease(&lease);
@@ -721,9 +764,9 @@ async fn tick(
     }
 }
 
-/// How long after the lease was asked for [`mark_local_recovery`] may go on. The loop sleeps a
-/// renew interval before it asks for the lease again: the mark gets half of what is left of the
-/// lease, the other half is for the answer to that call.
+/// How long after the lease was asked for [`mark_local_recovery`] may go on. The loop may ask for
+/// the lease again as late as a renew interval after that: the mark gets half of what is left of
+/// the lease, the other half is for the answer to that call.
 fn mark_time(config: &ElectionConfig) -> Duration {
     config.lease_duration.saturating_sub(config.renew_interval) / 2
 }
@@ -795,7 +838,7 @@ pub const ROLE_MAX: Duration = Duration::from_secs(2);
 /// A master stops taking writes (they fail with `UNAVAILABLE`), keeps feeding its replicas
 /// until every replica that is in sync has the newest entry (at most `drain`), releases the
 /// lease through `elector` and stops writing for good. A replica that was in sync then takes
-/// over at its next attempt, one renew interval later instead of one lease duration, with
+/// over at its next attempt, at most one renew interval later, with
 /// every acknowledged write. Returns `true` if the lease was released. A node that is not
 /// the master of a term takes no writes from now on either, waits for those in progress and
 /// returns `false`; a failed or slow (5 s) release is logged and the
@@ -1250,6 +1293,24 @@ mod tests {
             assert!(mark > Duration::ZERO, "no time with {renew} ms");
             assert!(mark <= Duration::from_secs(5), "{mark:?} with {renew} ms");
         }
+    }
+
+    #[test]
+    fn an_attempt_leaves_time_for_another_one() {
+        let time = |lease, renew| {
+            attempt_time(&ElectionConfig {
+                lease_duration: Duration::from_millis(lease),
+                renew_interval: Duration::from_millis(renew),
+                ..ElectionConfig::default()
+            })
+        };
+        assert_eq!(time(2000, 500), Duration::from_millis(750));
+        for renew in 1..=1000 {
+            let both = Duration::from_millis(renew) + time(2000, renew) * 2;
+            assert!(both <= Duration::from_secs(2), "{both:?} with {renew} ms");
+        }
+        // No room for two, but a healthy API still has time to answer.
+        assert_eq!(time(2000, 1999), Duration::from_millis(500));
     }
 
     /// As when a promotion hangs: the stop must get to the final snapshot all the same.
