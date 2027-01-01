@@ -104,9 +104,9 @@ the partition keeps its data even if all its pods sit on the drained node. Note:
   `topologySpreadConstraints`).
 - Kubernetes refuses to evict a pod that two budgets match, so do not add one of your own for these pods.
 
-**NetworkPolicy.** With `networkPolicy.enabled` only the pods of the release, its controller and the clients in
-`networkPolicy.allowFrom` may connect to the data pods, and only to the gRPC port. While the list is empty, no app can
-connect. Each entry is a peer as in a Kubernetes NetworkPolicy:
+**NetworkPolicy.** With `networkPolicy.enabled` only the pods of the release, the controller of the release (with
+`autoGrow`) and the clients in `networkPolicy.allowFrom` may connect to the data pods, and only to the gRPC port. While
+the list is empty, no client outside the release can connect. Each entry is a peer as in a Kubernetes NetworkPolicy:
 
 ```yaml
 networkPolicy:
