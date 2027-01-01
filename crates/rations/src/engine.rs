@@ -2521,7 +2521,7 @@ mod tests {
         let all = rows(all);
         assert!(all.contains("extra"), "{all}");
 
-        // A time limit is checked and not enforced.
+        // A time limit that is not reached changes nothing in the rows.
         let plain = engine
             .aggregate("shop", "*", &AggregateOptions::new().load_all())
             .unwrap();
