@@ -75,6 +75,7 @@ impl Link {
         self.way.send_replace(Way::Silent);
     }
 
+    /// Cuts the connections there are and takes new ones, also if the link is open already.
     pub fn open(&self) {
         self.way.send_replace(Way::Open);
     }
@@ -111,15 +112,21 @@ async fn listen(
             changed = way.changed() => if changed.is_err() { return },
             accepted = open.accept() => {
                 let Ok((client, _)) = accepted else { continue };
-                let limit = limit.load(Ordering::SeqCst);
-                tokio::spawn(carry(client, target, way.clone(), limit));
+                tokio::spawn(carry(client, target, way.clone(), Arc::clone(&limit)));
             }
         }
     }
 }
 
-async fn carry(client: TcpStream, target: SocketAddr, mut way: watch::Receiver<Way>, limit: u64) {
+async fn carry(
+    client: TcpStream,
+    target: SocketAddr,
+    mut way: watch::Receiver<Way>,
+    limit: Arc<AtomicU64>,
+) {
     let now = *way.borrow_and_update();
+    // After the way: a connection that the last change did not cut has the limit set before that.
+    let limit = limit.load(Ordering::SeqCst);
     if now == Way::Open {
         let Ok(server) = TcpStream::connect(target).await else {
             return;

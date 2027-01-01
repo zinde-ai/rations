@@ -147,6 +147,13 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
 - **Decided (picked by Claude, 2027-01-01):** only the newest health check of a pod counts while a pod looks for
   the master. The result of an older one, good or bad, is ignored, because it says nothing about the connection that
   came after it. Otherwise a master whose connection broke for a moment could be passed over.
+- **Decided (picked by Claude, 2027-01-01):** a health check whose connection breaks is sent again, every 10 ms and
+  within the same 0.5 s. A check can go out on a connection that is just ending, and its failure then says nothing
+  about the pod. A refused connection is not tried again, so a pod that is gone holds up no read. The cost: a pod
+  that takes connections and closes them at once holds up a read for 0.5 s, as a silent one does.
+- **Decided (picked by Claude, 2027-01-01):** a health check that was sent runs to its end, at most 0.5 s, also when the
+  read has its answer before that. A pod closes a connection on which many calls are cancelled, and with many
+  reads at once the cancelled checks would cut off a master that is just back.
 - **Decided (picked by Claude, 2027-01-01):** the pod that asks says in its request that it found no master, and
   only then a replica answers a `MASTER` read. A replica alone cannot know whether another pod still reaches the
   master. A pod of an older version ignores the remark and refuses, so an upgrade needs no order.

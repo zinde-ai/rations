@@ -1053,7 +1053,9 @@ themselves, and a pod that dies meanwhile loses nothing.
     the last time, or its connection broke during the read, the pod that asks first sends it a health check. With an
     answer within 0.5 s, whatever it says, that pod's answer to the read is waited for (after a broken connection
     the read is sent to it once more), and no replica is asked in its place. Only without one it counts as not found.
-    Only the newest health check of a pod counts.
+    Only the newest health check of a pod counts. One whose connection breaks is sent again within the same 0.5 s. A
+    pod that refuses connections counts as not found at once. A check that was sent is not cancelled when
+    the read has its answer before.
   - **As soon as a master feeds it again it refuses them.** It takes `REPLICA_OK` reads all the while, also while it
     catches up.
   - **It stays ready**, because clients find only ready pods. It is ready until it must replace its data by a full sync

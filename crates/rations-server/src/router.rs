@@ -80,6 +80,10 @@ pub(crate) const PING_TIMEOUT: Duration = Duration::from_secs(3);
 /// are asked too.
 const PATIENCE: Duration = Duration::from_millis(500);
 
+/// How long after a health check whose connection broke the next one is sent: that connection is gone
+/// by then.
+const CHECK_AGAIN_AFTER: Duration = Duration::from_millis(10);
+
 /// The partition that owns `key` in the first slot table of `partitions` partitions:
 /// `slot_of(key) mod partitions`. `partitions` of 0 counts as 1.
 ///
@@ -668,7 +672,10 @@ impl Router {
             let (number, channel) = (*checks, pods[at].channel.clone());
             async move {
                 tokio::time::sleep(after).await;
-                (at, number, is_alive(channel).await)
+                // On a task of its own, which ends the check also when the read needs it no more. A pod
+                // that gets many calls that are cancelled closes the connection.
+                let alive = tokio::spawn(is_alive(channel)).await;
+                (at, number, alive.unwrap_or(false))
             }
         };
         for round in 0..2 {
@@ -786,15 +793,23 @@ enum Found {
     Refused,
 }
 
-/// Whether the pod answers a health check within [`PATIENCE`], whatever it says.
+/// Whether the pod answers a health check within [`PATIENCE`], whatever it says. A check whose
+/// connection breaks is sent again in that time: it may have gone out on one that was ending already.
+/// A pod that cannot be connected to is not alive.
 async fn is_alive(channel: Channel) -> bool {
     let mut health = HealthClient::new(channel);
-    let check = health.check(HealthCheckRequest::default());
-    match tokio::time::timeout(PATIENCE, check).await {
-        Ok(Ok(_)) => true,
-        Ok(Err(status)) => !is_broken(&status),
-        Err(_) => false,
-    }
+    let check = async {
+        loop {
+            match health.check(HealthCheckRequest::default()).await {
+                Err(status) if has_lost_connection(&status) => {
+                    tokio::time::sleep(CHECK_AGAIN_AFTER).await;
+                }
+                Err(status) => return !is_broken(&status),
+                Ok(_) => return true,
+            }
+        }
+    };
+    tokio::time::timeout(PATIENCE, check).await.unwrap_or(false)
 }
 
 fn unsettled() -> Status {
@@ -837,6 +852,12 @@ fn is_broken(status: &Status) -> bool {
     crate::commands::keys::code_of(status) != Code::DeadlineExceeded
         && (std::error::Error::source(status).is_some()
             || matches!(status.code(), Code::Unknown | Code::Cancelled))
+}
+
+/// Whether `status` is from a connection that was there and ended, and not from a failure to connect.
+fn has_lost_connection(status: &Status) -> bool {
+    let broke = matches!(status.code(), Code::Unknown | Code::Cancelled);
+    std::error::Error::source(status).is_some() && is_broken(status) && (broke || timed_out(status))
 }
 
 /// Whether the pings of a connection were not answered ([`PING_TIMEOUT`]). Tonic gives such a call the
@@ -1254,6 +1275,35 @@ mod tests {
             assert_eq!(read.await.unwrap(), "the master");
             assert_eq!(asked.load(Ordering::SeqCst), 3, "{first_fails:?}");
         }
+    }
+
+    /// The time for a sign of life is the same, however often the connection breaks meanwhile.
+    #[tokio::test]
+    async fn a_pod_that_closes_every_connection_or_takes_none_is_not_alive() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let taken = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&taken);
+        let pod = tokio::spawn(async move {
+            while let Ok((connection, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                drop(connection);
+            }
+        });
+        let channel = || {
+            let endpoint = Endpoint::from_shared(format!("http://{address}"));
+            endpoint.unwrap().connect_lazy()
+        };
+        let start = Instant::now();
+        assert!(!is_alive(channel()).await);
+        assert!(start.elapsed() < PATIENCE * 2);
+        assert!(taken.load(Ordering::SeqCst) > 1, "it was asked only once");
+
+        pod.abort();
+        assert!(pod.await.unwrap_err().is_cancelled());
+        let start = Instant::now();
+        assert!(!is_alive(channel()).await);
+        assert!(start.elapsed() < PATIENCE, "waited for a pod that is gone");
     }
 
     #[test]

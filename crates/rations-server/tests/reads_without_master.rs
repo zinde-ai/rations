@@ -17,7 +17,7 @@ use rations_server::pb::{
 };
 use rations_server::router::FORWARDED;
 use rations_server::{serve, Node, Router, RouterConfig};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tonic::transport::Channel;
 use tonic::{Code, Request, Response, Status};
@@ -1228,4 +1228,76 @@ async fn a_master_whose_connection_breaks_under_a_read_and_a_health_check_is_ask
         assert_eq!(master.reads.load(Ordering::SeqCst), 2);
         assert_eq!(replica.stand_ins.load(Ordering::SeqCst), 0);
     }
+}
+
+/// Has many reads and a health check under way on a connection to a living master, and breaks it
+/// `breaks` times in a row, over and over again. The replica has lost the master as well and would stand
+/// in, with an old value.
+async fn only_the_master_answers(rounds: usize, breaks: usize) {
+    // The replica does not stop before the test ends.
+    let cluster = Cluster::start(&Setup::new(2, true, LEASE * 40)).await;
+    let [a, b] = &cluster.pods[..] else {
+        unreachable!()
+    };
+    let asked = cluster.other.as_ref().unwrap().addr();
+    let key = key_of("d:", 0, 0);
+    set(a.direct, &key, &[("n", "old")]).await.unwrap();
+    cluster.replicated().await;
+    a.stream.close();
+    wait_until("the replica to lose its master", || !b.node.is_synced()).await;
+    let client = typed(asked).await;
+    let value = async || {
+        let request = pb::HashGetRequest {
+            key: key.clone(),
+            field: "n".to_owned(),
+        };
+        let reply = client.clone().hash_get(request).await.unwrap();
+        String::from_utf8(reply.into_inner().value).unwrap()
+    };
+
+    for round in 0..rounds {
+        let new = format!("new {round}");
+        set(a.direct, &key, &[("n", &new)]).await.unwrap();
+        // Out of reach, once its connections are closed: the replica stands in.
+        a.calls.close();
+        let closed = Instant::now();
+        while value().await != "old" {
+            assert!(closed.elapsed() < LEASE, "round {round}: not out of reach");
+        }
+
+        // The master gets what is sent to it, and its answers do not arrive.
+        a.calls.stall_new_ones_after(0);
+        a.calls.open();
+        while TcpStream::connect(a.addr()).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let cut = async {
+            for left in (0..breaks).rev() {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                if left == 0 {
+                    a.calls.stall_new_ones_after(u64::MAX);
+                }
+                // The connections there are break, and new ones are taken all the time.
+                a.calls.open();
+            }
+        };
+        let reads = futures::future::join_all((0..100).map(|_| value()));
+        let ((), answers) = tokio::join!(cut, reads);
+        let old = answers.iter().filter(|&answer| *answer != new).count();
+        assert_eq!(old, 0, "round {round}: a replica stood in");
+    }
+    assert!(!b.node.is_synced() && !b.node.is_master());
+}
+
+/// Now and then a health check that follows the break goes out on the same connection while that ends,
+/// and fails too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_replica_stands_in_while_the_connection_to_a_living_master_ends() {
+    only_the_master_answers(150, 1).await;
+}
+
+/// The health check that follows the break is always lost, with the next connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_replica_stands_in_while_connections_to_a_living_master_break_again() {
+    only_the_master_answers(5, 2).await;
 }
