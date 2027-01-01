@@ -676,13 +676,14 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   - Only these queries stop waiting for a thread or an index change at their limit. Writes keep their rules, whole or not
     at all.
   - A limit above one year counts as one year, because the clock cannot hold every value that is allowed.
-- **Decided (picked by Claude, 2027-01-01):** the cost of the time limit to queries is accepted.
+- **Decided (owner, 2027-01-01):** the cost of the time limit to queries is accepted, also with the higher cost that the
+  real Go client showed (below the first table).
   - **Queries without any limit** stay within the 3% target: no `timeout_ms` and no deadline of the call.
   - **Queries with the 10 s deadline that both clients send by default**, and no `timeout_ms`, are the normal case. They have a
     limit, so they take the task of their own described above, and the calling thread reads the shards. With 8 clients
     at once the server answers 6% to 35% more of them. Some cost more than 3% all the same: on one partition the sorted range
-    search and the aggregations take 4% to 5% longer for a single client (12 to 16 µs), and the aggregations
-    and the sorted search on three partitions use 3% to 5% more processor time.
+    search and the aggregations take 4% to 5% longer for a single client (12 to 16 µs). The aggregations
+    use 3% to 7% more processor time, and so does the sorted range search on three partitions, with 3%.
   - Measured with the queries of `make bench-grpc` in a release build, on a quiet machine with 16 CPUs: 10,000 hashes, all
     pods in one process, and nothing that reaches its limit. "Before" is commit `1af11aa`, which only validates
     `timeout_ms`. "After" is the server with all that is described above: the limit on every partition, the task of its own and
@@ -705,6 +706,10 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   | Aggregation with count and sum | 3 | 446 → 449 µs | +0.4% | 5930 → 6586 | +11.1% | 2025 → 2095 µs | +3.4% |
   | Aggregation with average and filter | 3 | 459 → 459 µs | +0.9% | 5877 → 6546 | +11.0% | 2037 → 2106 µs | +3.3% |
   | The same with count and sum, by cursor | 3 | 565 → 574 µs | +1.3% | 5131 → 5477 | +6.7% | 2281 → 2400 µs | +5.4% |
+
+  With the real Go client, its default 10 s deadline and the servers in processes of their own, a search by word on one
+  partition used 6.6% more processor time per query, where the benchmark in one process shows −0.8%. The difference held when
+  it was measured again with fresh processes, and the old version against itself showed about 0%. Its cause is not known.
 
   | Query without any limit | Partitions | Time of a call | Calls per second | Processor time |
   |---|---|---|---|---|
