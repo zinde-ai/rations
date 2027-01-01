@@ -2,6 +2,7 @@ package client_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -63,5 +64,45 @@ func TestTimeLimitIsNotRetried(t *testing.T) {
 		if client.IsQueryTimeout(err) {
 			t.Errorf("IsQueryTimeout(%v) = true", err)
 		}
+	}
+}
+
+// TestPassedTimeoutOfARealServer: the error of a real pod says whose limit passed, and a query with
+// time enough is answered.
+func TestPassedTimeoutOfARealServer(t *testing.T) {
+	c := connect(t, startPartitions(t, 2).target(), client.WithTimeout(time.Minute))
+	ctx := context.Background()
+	ok(t, c.CreateIndex(ctx, client.IndexDefinition{
+		Name:     "slow",
+		Prefixes: []string{"s:"},
+		Fields:   []client.IndexField{{Name: "n", Type: client.NumericField, Sortable: true}},
+	}))
+	const documents = 20_000
+	var entries []client.HashEntry
+	for i := range documents {
+		n := client.Field{Name: "n", Value: []byte(fmt.Sprint(i))}
+		entries = append(entries, client.HashEntry{Key: fmt.Sprintf("s:%d", i), Fields: []client.Field{n}})
+	}
+	must(c.HashSetMany(ctx, entries))
+	groups := func(timeout time.Duration) *client.AggregateOptions {
+		return &client.AggregateOptions{Timeout: timeout, Steps: []client.Step{client.GroupBy([]string{"n"})}}
+	}
+	// One group for each document takes far longer than 1 ms.
+	_, err := c.Aggregate(ctx, "slow", "*", groups(time.Millisecond))
+	if client.Code(err) != codes.DeadlineExceeded || !client.IsQueryTimeout(err) {
+		t.Errorf("Aggregate past its Timeout: %v", err)
+	}
+	_, err = c.AggregateCursor(ctx, "slow", "*", 1, groups(time.Millisecond))
+	if client.Code(err) != codes.DeadlineExceeded || !client.IsQueryTimeout(err) {
+		t.Errorf("AggregateCursor past its Timeout: %v", err)
+	}
+	if found := must(c.Aggregate(ctx, "slow", "*", groups(time.Minute))); len(found.Rows) != documents {
+		t.Errorf("a generous Timeout gave %d rows", len(found.Rows))
+	}
+	short, cancel := context.WithTimeout(ctx, 5*time.Millisecond)
+	defer cancel()
+	_, err = c.Aggregate(short, "slow", "*", groups(time.Minute))
+	if client.Code(err) != codes.DeadlineExceeded || client.IsQueryTimeout(err) {
+		t.Errorf("Aggregate past the deadline of its context: %v", err)
 	}
 }
