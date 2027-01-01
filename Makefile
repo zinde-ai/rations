@@ -1,4 +1,4 @@
-.PHONY: help build test test-changed lint fmt-check docs dictionaries notices soak soak-measure bench bench-grpc go-build go-test go-client-tools go-client-proto go-client-proto-check go-client-test
+.PHONY: help build test test-changed lint fmt-check docs dictionaries notices soak soak-measure bench bench-grpc scaling-test go-build go-test go-client-tools go-client-proto go-client-proto-check go-client-test
 .PHONY: playground-local playground playground-up playground-status playground-test playground-down
 .PHONY: docker-smoke helm-test grow-test alerts-test e2e failover-test drain-test
 
@@ -50,6 +50,9 @@ bench: ## Benchmark the library engine (hash_set, search, aggregation); criterio
 
 bench-grpc: ## Benchmark the typed gRPC calls (HashSet, HashSetMany, Search, Aggregate, cursors) on one pod and a cluster (loopback; RATIONS_BENCH_SIZE, _SECS, _CLIENTS, _CONNECTIONS, _PARTITIONS)
 	cargo bench --locked -p rations-server --bench grpc
+
+scaling-test: ## Measure calls per second over cores and partitions, on a server and client machines over SSH (SERVER, CLIENTS, SERVER_ADDR; `local` is this PC)
+	@deploy/scaling/run.sh
 
 go-build: ## Build the native library the Go module links (target/release/librations_ffi.a)
 	cargo build --locked --release -p rations-ffi

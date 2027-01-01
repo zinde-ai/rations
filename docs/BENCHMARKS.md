@@ -11,6 +11,7 @@ you rely on one, and write the machine and command next to any number you add.
 |---|---|---|
 | `make bench` (`cargo bench -p rations --bench engine`) | The library engine: `hash_set` with the index kept, from one thread and from four, searches, aggregations (criterion; reports in `target/criterion`) | `RATIONS_BENCH_SIZES=1000,5000` |
 | `make bench-grpc` | The same shapes, 1,000 hashes set in one call, and one aggregation read by a cursor, through the typed gRPC calls on one pod and on a cluster, Rust client on loopback | `RATIONS_BENCH_SIZE`, `_SECS`, `_CLIENTS`, `_PARTITIONS=1,3,6`; `_METRICS=1` turns the metrics on |
+| `make scaling-test` | Calls per second as Rations gets more cores and more partitions, with the server and the clients on machines of their own | `SERVER`, `CLIENTS`, `SERVER_ADDR`, `CORES`, `PARTITIONS` and more, see "Scaling over cores and partitions" |
 | `cargo bench -p rations --bench queries` | Insert, bulk load, loading a snapshot file, filters, numeric ranges, sort, deep pages, grouping, read+write mix, look-ups by key, tag patterns at 100 K and 1 M records | `RATIONS_BENCH_10M=1` adds 10 M; `RATIONS_BENCH_SIZES` |
 | `cargo bench -p rations --bench memory` | Live heap per record after a bulk load, and the time and peak of loading a snapshot, from a file and from bytes in memory (counting allocator) | as `queries` |
 | `cargo bench -p rations --bench words` | Memory per record of a `text` field matched by words, against a plain field | |
@@ -164,6 +165,84 @@ Calls/s, the middle of three runs, with that many calls at once. The clients sha
 | Search `@price:[100 400]` sorted by price | 2,601 | 2,844 | 2,908 | 2,919 | 2,894 | 2,940 |
 | Aggregate by `cat`, count + sum, sorted | 3,537 | 3,872 | 4,095 | 4,231 | 4,008 | 4,060 |
 | Aggregate by `cat`, avg, apply, filter | 3,298 | 3,883 | 4,105 | 4,224 | 4,147 | 3,900 |
+
+### Scaling over cores and partitions
+
+`make scaling-test` measures how many calls per second Rations answers as it gets more cores and more partitions. It needs
+one server machine and one or more client machines. **The tables below are not measured yet**, so whether Rations scales
+with cores and partitions is still open. With two clients on machines of their own:
+
+```sh
+SERVER=server CLIENTS=client-a,client-b SERVER_ADDR=10.0.0.1 make scaling-test
+```
+
+It copies its programs to the machines over SSH, prints both tables and what the machines are, and removes what it
+started and copied. It does not change this document. This tries it on one PC, where server and clients share the CPUs, so
+its rates do not belong in the tables:
+
+```sh
+SERVER=local CLIENTS=local,local CORES=1,2 PARTITIONS=1,2 CORES_PER_PARTITION=1 make scaling-test
+```
+
+| Calls per second | 1 core | 2 cores | 4 cores | 8 cores | 16 cores |
+|---|---:|---:|---:|---:|---:|
+| Set a hash, index maintained | not measured | not measured | not measured | not measured | not measured |
+| Search `@cat:{shoes}` | not measured | not measured | not measured | not measured | not measured |
+| Aggregate by `cat`, count + sum, sorted | not measured | not measured | not measured | not measured | not measured |
+
+| Calls per second, 2 cores for each partition | 1 partition | 2 partitions | 4 partitions | 8 partitions |
+|---|---:|---:|---:|---:|
+| Set a hash, index maintained | not measured | not measured | not measured | not measured |
+| Search `@cat:{shoes}` | not measured | not measured | not measured | not measured |
+| Aggregate by `cat`, count + sum, sorted | not measured | not measured | not measured | not measured |
+
+How it measures:
+
+- The first table has one partition with more and more cores. The second has more and more partitions on the same
+  server. All steps have the same number of records, and a step that is in both tables is measured once.
+- Each partition is one `rations-server` process that `taskset` holds to its own cores, without Kubernetes. The servers
+  know each other by `--partition-peers`. Everything else is the default: one master, no replica, no snapshots. Replicas
+  on the same machine would take cores away.
+- A core is a physical core, and only one of its hardware threads is used. In the step with 16 cores on a server that has
+  16, the system and the network share those cores with Rations.
+- The calls are three shapes of `make bench-grpc`, made with the Rust client without retries. The clients spread them over
+  all partitions.
+- The calls under way at once grow with the cores, and the clients share them evenly. Each client has a connection to every
+  partition for each 8 of its calls, so no call waits for a place on one.
+- A rate is the sum of the calls of all clients that ended in one window of time, divided by its length. The clients start
+  together once all are connected, and the window opens 0.5 s later. They go on calling until the windows of all are
+  closed. The tables show the median of the runs.
+- A call that fails, or finds another number of results than there are, ends the measurement without a table.
+- Before it starts anything, the command refuses to run if another program on the server already listens on one of
+  its ports.
+- A rate has a `*` if a client machine was above 80 % busy in one of its runs: then the client may be the limit. Add
+  client machines and measure again.
+
+What the machines need:
+
+- Linux on the processor type of the PC that runs the command, as new as Debian 12 or Ubuntu 24.04, with `lscpu`, and on
+  the server `taskset`. Nothing is installed on them.
+- A server with as many physical cores as the largest step: 16 with the defaults. A virtual CPU of a rented machine is
+  often only half a core; `lscpu` shows the threads of each core.
+- SSH without a password, by the settings and keys of the user. The host keys must be known already.
+- **A private network** between them. Rations has no login and no encryption, and the servers listen on `SERVER_ADDR`.
+- On the PC that runs the command: python3, ssh and docker, which builds the programs on Debian 12. If every machine is
+  `local`, cargo builds them, and neither ssh nor docker is needed.
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `SERVER` | SSH name of the server, or `local` for this PC | required |
+| `CLIENTS` | SSH names of the clients with commas, or `local` | required |
+| `SERVER_ADDR` | Private IP address of the server, which the clients call | `127.0.0.1` with `SERVER=local`, else required |
+| `CORES` | Cores of each step with one partition | `1,2,4,8,16` |
+| `PARTITIONS` | Partitions of each step of the second table | `1,2,4,8` |
+| `CORES_PER_PARTITION` | Cores of each partition in the second table | `2` |
+| `RECORDS` | Records in all partitions together | `100000` |
+| `SECS` | Length of a window in seconds | `10` |
+| `RUNS` | Windows for each rate | `3` |
+| `CALLS_PER_CORE` | Calls under way at once for each core of the server | `32` |
+| `PORT` | Port of the first partition; each further one has the next | `50051` |
+| `BIN_DIR` | Folder with the programs `rations-server` and `scaling`, instead of building them | none |
 
 ### What metrics cost
 

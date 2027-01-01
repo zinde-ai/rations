@@ -1590,6 +1590,45 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
 - **Decided (picked by Claude, 2027-01-01):** a browser test checks these texts and that an empty time limit sends none,
   because only a real page shows what an empty input sends. It fakes the failing answers: whether a real query passes a
   tiny limit depends on the speed of the machine.
+- **Decided (picked by Claude, 2027-01-01):** the steps of `make scaling-test` are 1, 2, 4, 8 and 16 cores with one
+  partition, then 1, 2, 4 and 8 partitions with 2 cores each on the same server. The step that is in both tables is
+  measured once. Each line can then be read on its own.
+- **Decided (picked by Claude, 2027-01-01):** a "pod" in it is one `rations-server` process held to its cores with
+  `taskset`, without Kubernetes, and `--partition-peers` connects the partitions. The server takes its number of
+  shards from the CPUs it may use, so it behaves as in a pod of that size, and the rented machines need no cluster.
+- **Decided (picked by Claude, 2027-01-01):** one core means one physical core, of which one hardware thread is used,
+  as `lscpu` lists them. Two threads of a core are not two cores and would make the scaling look worse, or the number
+  of cores better, than it is.
+- **Decided (picked by Claude, 2027-01-01):** the servers run with their defaults, one master per partition, without
+  replicas and snapshots. That is what a user gets, and replicas on the same machine would take cores away.
+- **Decided (picked by Claude, 2027-01-01):** the command is `deploy/scaling/run.sh` with environment variables as
+  settings, like the other scripts under `deploy/`. The work is done in Python, as in other scripts there, because it
+  follows many programs at once and has to end them all after a Ctrl-C.
+- **Decided (picked by Claude, 2027-01-01):** the load program is an example of `rations-client` and uses the public
+  client, because that is what an app would see. It turns the client's retries off, so that no failed call stays
+  hidden, and an answer with a wrong number of results counts as a failure.
+- **Decided (picked by Claude, 2027-01-01):** the calls are a hash set, a tag search and a sorted aggregation with the
+  shapes of `make bench-grpc`, and the total number of records is the same in every step. One write and two reads show
+  the scaling in a table that is easy to read.
+- **Decided (picked by Claude, 2027-01-01):** the calls under way at once grow with the cores, 32 for each, and the
+  clients share them evenly, with a connection to each partition for every 8. A fixed number would leave 16 cores idle
+  or overload one.
+- **Decided (picked by Claude, 2027-01-01):** a call counts if it ends in the window. The window opens 0.5 s after the
+  clients start together, and they go on calling until the windows of all are closed, so that no client counts while
+  another is not calling yet or any more.
+- **Decided (picked by Claude, 2027-01-01):** a rate is marked if a client machine was above 80 % busy in any of its
+  runs, not only in the median one, because a mark too many does less harm than one too few.
+- **Decided (picked by Claude, 2027-01-01):** for other machines the programs are built on Debian 12 with Docker, and
+  with cargo if every machine is `local`. What is built on a newer system may not start on an older one. Nothing is
+  installed on the machines.
+- **Decided (picked by Claude, 2027-01-01):** SSH uses the user's own settings and keys, never asks for a password and
+  keeps the check of host keys on. The servers listen only on `SERVER_ADDR`, and the document asks for a private
+  network, because Rations has no login and no encryption.
+- **Decided (picked by Claude, 2027-01-01):** `make scaling-test` refuses to start if another program on the server
+  machine listens on one of its ports. Its clients could otherwise write their records into somebody else's
+  `rations-server`.
+- **Decided (picked by Claude, 2027-01-01):** the tables go to standard output and the progress to standard error, and
+  the command does not change `docs/BENCHMARKS.md`, so that the user can look at the result first.
 
 ## Open questions
 The owner answers each, or an agent chooses (see the top of this file). Delete the line
