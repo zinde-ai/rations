@@ -26,10 +26,12 @@ use rations::aggregate::cursors::{
     self as store, Batch, DEFAULT_COUNT, MAX_IDLE_MS, NO_SUCH_CURSOR,
 };
 use rations::aggregate::Outcome;
+use rations::wire::start_cursor;
 
 use super::aggregate;
 use super::reply::Reply;
 use super::{index, keys};
+use crate::query_limit::QueryLimit;
 use crate::router::Router;
 use crate::Node;
 
@@ -195,7 +197,8 @@ impl Cursors {
     }
 
     /// The first batch of the reserved cursor `id`, in [`wire`] form; the cursor keeps the
-    /// rest, or is gone if this batch is the last or the rest does not fit in the pod's limit.
+    /// rest, or is gone if this batch is the last or the rest does not fit in the pod's limit. Fails
+    /// without an open cursor once the time limit of the call has passed.
     fn start(
         &self,
         node: &Node,
@@ -205,7 +208,9 @@ impl Cursors {
         max_idle: Duration,
     ) -> Reply {
         let made_of: store::Made<'_> = &|name| index::made(node, name);
-        batch_reply(self.store.start(id, outcome, count, max_idle, made_of))
+        let (page, deadline) = ((count, max_idle), QueryLimit::current().deadline());
+        let started = start_cursor(&self.store, id, outcome, page, made_of, deadline);
+        batch_reply(started)
     }
 
     /// `READ`: the next batch of cursor `id` through `index` (the one the alias stands for) in
@@ -280,13 +285,13 @@ pub(super) async fn open(
         Ok(id) => id,
         Err(error) => return error,
     };
-    // Gives the place up if the rows fail or the client goes away before they are made.
-    let place = scopeguard::guard((), |()| node.cursors.cancel(id));
+    // Gives the place up if the rows fail, the client goes away or the time limit passes before the
+    // cursor is open. An open one stays.
+    let _place = scopeguard::guard((), |()| node.cursors.cancel(id));
     let outcome = match rows.await {
         Ok(outcome) => outcome,
         Err(error) => return error,
     };
-    scopeguard::ScopeGuard::into_inner(place);
     let count = options.count.unwrap_or(DEFAULT_COUNT) as usize;
     let max_idle = options.max_idle.unwrap_or(MAX_IDLE_MS).min(MAX_IDLE_MS);
     let reply = node.cursors.start(

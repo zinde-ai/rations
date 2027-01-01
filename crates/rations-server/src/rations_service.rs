@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use tonic::{Request, Response, Status};
 
+use crate::query_limit::{apart, QueryLimit};
 use crate::{pb, typed, Node};
 
 /// Serves the `Rations` service on a node.
@@ -14,6 +15,11 @@ pub(crate) struct RationsService {
 impl RationsService {
     pub(crate) fn new(node: Arc<Node>) -> RationsService {
         RationsService { node }
+    }
+
+    /// The time limit of the query `request`, whose option is `timeout_ms`.
+    fn limit<T>(&self, request: &Request<T>, timeout_ms: Option<u64>) -> QueryLimit {
+        QueryLimit::of_call(&self.node.acks, request.metadata(), timeout_ms)
     }
 }
 
@@ -345,25 +351,36 @@ impl pb::rations_server::Rations for RationsService {
         &self,
         request: Request<pb::SearchRequest>,
     ) -> Result<Response<pb::SearchResponse>, Status> {
-        typed::search::search(&self.node, request.into_inner())
-            .await
-            .map(Response::new)
+        let limit = self.limit(&request, request.get_ref().timeout_ms);
+        let (node, request) = (Arc::clone(&self.node), request.into_inner());
+        let work = Box::pin(async move { typed::search::search(&node, request).await });
+        let answer = limit.hold(async { apart(work).await? }).await;
+        answer.map(Response::new)
     }
 
     async fn aggregate(
         &self,
         request: Request<pb::AggregateRequest>,
     ) -> Result<Response<pb::AggregateResponse>, Status> {
-        typed::aggregate::aggregate(&self.node, request.into_inner())
-            .await
-            .map(Response::new)
+        let limit = self.limit(&request, request.get_ref().timeout_ms);
+        let (node, request) = (Arc::clone(&self.node), request.into_inner());
+        let work = Box::pin(async move { typed::aggregate::aggregate(&node, request).await });
+        let answer = limit.hold(async { apart(work).await? }).await;
+        answer.map(Response::new)
     }
 
     async fn aggregate_cursor(
         &self,
         request: Request<pb::AggregateCursorRequest>,
     ) -> Result<Response<pb::CursorBatchResponse>, Status> {
-        typed::aggregate::aggregate_cursor(&self.node, request.into_inner())
+        // Only the rows are made apart: a cursor must not open after the limit ended the call.
+        let aggregate = request.get_ref().aggregate.as_ref();
+        let limit = self.limit(&request, aggregate.and_then(|a| a.timeout_ms));
+        limit
+            .hold(Box::pin(typed::aggregate::aggregate_cursor(
+                &self.node,
+                request.into_inner(),
+            )))
             .await
             .map(Response::new)
     }

@@ -13,10 +13,12 @@ use std::time::Instant;
 
 use rations::query::parts::QueryParts;
 use rations::query::Query;
+use tonic::metadata::MetadataMap;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::call_limit::finish;
+use crate::commands::reply::Reply;
 use crate::commands::Access;
 use crate::convert::{self, status_from};
 use crate::pb;
@@ -25,6 +27,7 @@ use crate::pb::admin_server::Admin;
 use crate::pb::data_client::DataClient;
 use crate::pb::data_server::Data;
 use crate::pb::internal_client::InternalClient;
+use crate::query_limit::QueryLimit;
 use crate::route::{every_partition, one_table, Route};
 use crate::router::{Router, Target, FORWARDED, MAX_INTERNAL_MESSAGE_BYTES};
 use crate::service::{blocking, AdminService, DataService};
@@ -881,6 +884,36 @@ impl InternalService {
     pub(crate) fn new(node: Arc<Node>) -> Self {
         Self { node }
     }
+
+    /// Runs the index command `args`, which is called `name`, on this partition for another pod.
+    async fn index_command(
+        &self,
+        metadata: &MetadataMap,
+        args: Vec<Vec<u8>>,
+        name: &str,
+        access: Access,
+    ) -> Result<Reply, Status> {
+        // A cursor is on the pod that made it, whatever the slots are now.
+        let router = self.node.router.as_ref();
+        let router = router.filter(|_| name != "ft._cursor");
+        let mut version = None;
+        if let Some(router) = router {
+            version = router.catch_up(metadata).await;
+            router.check_version(version)?;
+        }
+        let _reading = self.node.reading().await?;
+        let stand_in = match access {
+            Access::Read => self.node.stand_in(metadata)?,
+            _ => None,
+        };
+        let replica_ok = stand_in.is_some();
+        let reply = crate::commands::index::local(&self.node, args, version, replica_ok).await?;
+        self.node.still_stands_in(stand_in).await?;
+        if let Some(router) = router.filter(|_| !access.writes()) {
+            router.recheck_version(version).await?;
+        }
+        Ok(reply)
+    }
 }
 
 #[tonic::async_trait]
@@ -899,25 +932,13 @@ impl pb::internal_server::Internal for InternalService {
             .map(|n| String::from_utf8_lossy(n).to_ascii_lowercase())
         {
             if let Some(access) = crate::commands::index::access(&name) {
-                // A cursor is on the pod that made it, whatever the slots are now.
-                let router = router.filter(|_| name != "ft._cursor");
-                let mut version = None;
-                if let Some(router) = router {
-                    version = router.catch_up(&metadata).await;
-                    router.check_version(version)?;
-                }
-                let _reading = self.node.reading().await?;
-                let stand_in = match access {
-                    Access::Read => self.node.stand_in(&metadata)?,
-                    _ => None,
+                // Only the parts of a query come with one. A write is done whole or not at all.
+                let limit = match access {
+                    Access::Read => QueryLimit::of_part(&metadata),
+                    _ => QueryLimit::default(),
                 };
-                let replica_ok = stand_in.is_some();
-                let reply =
-                    crate::commands::index::local(&self.node, args, version, replica_ok).await?;
-                self.node.still_stands_in(stand_in).await?;
-                if let Some(router) = router.filter(|_| !access.writes()) {
-                    router.recheck_version(version).await?;
-                }
+                let part = Box::pin(self.index_command(&metadata, args, &name, access));
+                let reply = limit.hold(part).await?;
                 return Ok(Response::new(crate::commands::keys::to_proto(&reply)));
             }
         }

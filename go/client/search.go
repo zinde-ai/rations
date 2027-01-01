@@ -183,7 +183,8 @@ type SearchOptions struct {
 	// Language is the language of the query's stems; empty means english, the only one. It does not
 	// choose the language of the text that is searched: TextQuery.Language does.
 	Language string
-	// Timeout is the requested query time limit. The current server validates it only.
+	// Timeout is the longest the server works on the query, waiting included. When it passes, the call
+	// fails without a result and IsQueryTimeout is true for the error; the call is not tried again.
 	// Positive durations below one millisecond are sent as one millisecond. Zero leaves it out.
 	Timeout time.Duration
 	// WithPageToken asks for SearchResult.PageToken, to continue after the page with After. An

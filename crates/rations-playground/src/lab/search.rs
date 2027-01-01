@@ -16,7 +16,7 @@
 //!  "highlight": {"fields": ["title"], "open": "<mark>", "close": "</mark>"},
 //!  "filters": [{"field": "price", "min": {"inclusive": 10}, "max": {"exclusive": 50}}],
 //!  "params": {"low": "10"}, "dialect": 2, "verbatim": false, "with_sort_keys": true,
-//!  "with_page_token": true, "after": "AQID",
+//!  "with_page_token": true, "after": "AQID", "timeout_ms": 500,
 //!  "field_filters": [{"tag": {"field": "brand", "values": ["x"]}},
 //!                    {"range": {"field": "price", "min": {"inclusive": 10}}}],
 //!  "text": {"words": "red shoes", "fields": ["category", "description"],
@@ -49,8 +49,10 @@
 //!   before and returns what follows it, with the next token; empty or `null` is from the start.
 //!   A token is base64 text here, and another text is a 400 from the playground. Whether the token
 //!   fits the search is for the server to say; it refuses one with an `offset`.
-//! - Left out on purpose: `scorer` (there is one), `language` beside `text` (only english) and `timeout_ms` (not
-//!   enforced). A body that names them, or any other unknown name, is a 400.
+//! - `timeout_ms` is the time the server gives the query (absent or 0: no limit). Past it the answer is a 504
+//!   with the server's text.
+//! - Left out on purpose: `scorer` (there is one) and `language` beside `text` (only english). A body that
+//!   names them, or any other unknown name, is a 400.
 //!
 //! The answer is
 //! `{"index": "docs", "total": n, "elapsed_ms": n, "page_token": "...",
@@ -274,6 +276,8 @@ pub struct SearchBody {
     pub dialect: Option<u32>,
     /// Look for the words as typed, without their other forms.
     pub verbatim: bool,
+    /// How long the query may take, in milliseconds; 0: no limit.
+    pub timeout_ms: Option<u64>,
     /// Give each document the value it was sorted by.
     pub with_sort_keys: bool,
     /// Give a token with the page, to continue after it.
@@ -465,6 +469,7 @@ pub fn to_request(body: SearchBody) -> LabResult<pb::SearchRequest> {
         params: to_params(body.params),
         dialect: body.dialect,
         verbatim: body.verbatim,
+        timeout_ms: body.timeout_ms,
         with_sort_keys: body.with_sort_keys,
         with_page_token: body.with_page_token,
         after: body.after,
@@ -567,7 +572,7 @@ mod tests {
             );
         }
         // Names left out on purpose are refused, like any unknown name.
-        for name in ["scorer", "timeout_ms", "language", "filter", "param"] {
+        for name in ["scorer", "language", "filter", "param"] {
             let json = format!(r#"{{"index": "i", "query": "*", "{name}": 1}}"#);
             assert!(message(body(&json).unwrap_err()).contains(name));
         }

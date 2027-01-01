@@ -8,12 +8,15 @@
 
 use std::sync::Arc;
 
-use rations::aggregate::documents::{stage, Doc, Plan, MAX_DOCUMENTS};
+use rations::aggregate::documents::{Doc, Plan, MAX_DOCUMENTS};
 use rations::aggregate::Outcome;
 use rations::query::parts::QueryParts;
+use rations::wire::{limit, stage};
 
 use super::reply::Reply;
 use super::search;
+use crate::query_limit::QueryLimit;
+use crate::reply_limit::search_error;
 use crate::route::Route;
 use crate::Node;
 
@@ -26,18 +29,20 @@ pub(crate) async fn run(
     same: bool,
 ) -> Result<Outcome, Reply> {
     let mut fetch = rations::wire::documents_search(plan);
-    let search = if plan.scored() {
+    let mut search = if plan.scored() {
         search::parse_search_internal_scored(plan.definition(), &fetch)?
     } else {
         search::parse_search_internal(plan.definition(), &fetch)?
     };
+    let deadline = QueryLimit::current().deadline();
+    limit(&mut search.query, deadline);
     if same {
         fetch = search::with_definition(plan.definition(), fetch, false);
     }
     // With `ADDSCORES` the documents score as an `FT.SEARCH` of the same query does.
     let (command, _) = search::scored_command(node, route, &search, &fetch).await?;
     let parts: Vec<QueryParts> = search::gather(node, route, &command, b"FT._PARTS").await?;
-    let result = QueryParts::merge(parts, &search.query).map_err(|e| Reply::err(e.to_string()))?;
+    let result = QueryParts::merge(parts, &search.query).map_err(search_error)?;
     if !plan.pushes_sort() && result.total > MAX_DOCUMENTS as u64 {
         return Err(search::not_supported(&format!(
             "an aggregation over more than {MAX_DOCUMENTS} documents before its first group_by"
@@ -52,5 +57,5 @@ pub(crate) async fn run(
             score: row.score.unwrap_or(1.0),
         })
         .collect();
-    stage(plan, &docs, result.total).map_err(Reply::from)
+    stage(plan, &docs, result.total, deadline).map_err(Reply::from)
 }

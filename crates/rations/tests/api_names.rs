@@ -203,9 +203,13 @@ fn the_word_parsers_are_only_in_the_hidden_wire_module() {
             "analyzer_words",
             "choose_for_aggregation",
             "choose_for_search",
+            "decode_parts",
             "documents_search",
             "encode_analyzer",
+            "encode_parts",
+            "limit",
             "no_index_over",
+            "outcome_of",
             "parse_aggregate",
             "parse_alter",
             "parse_create",
@@ -215,6 +219,8 @@ fn the_word_parsers_are_only_in_the_hidden_wire_module() {
             "parse_search_internal_scored",
             "parse_search_scored",
             "returned_words",
+            "stage",
+            "start_cursor",
         ]
     );
 

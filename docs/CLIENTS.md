@@ -49,6 +49,12 @@ addresses of the pods, so that it can spread its calls over them and go on when 
   it). When it passes, the call fails with `DEADLINE_EXCEEDED` and is not tried again, and neither is
   a call that the server itself answered with `DEADLINE_EXCEEDED`. A write that failed so may have
   been applied.
+- **Time limit of a query.** `timeout_ms` (`Timeout` in Go) limits one search, aggregation or opening of a cursor. The
+  server stops its work on every partition when it passes, or when the deadline of the call does, and you get
+  `DEADLINE_EXCEEDED` and no rows. `is_query_timeout()` in Rust and `IsQueryTimeout(err)` in Go are true only when
+  `timeout_ms` passed. In a client of your own, look for the metadata key `rations-time-limit` with the value
+  `timeout_ms`. Neither client tries such a call again. After an `UNAVAILABLE` the next try has the full
+  `timeout_ms` again, within the deadline of the call. Reading an open cursor has no query limit.
 - **Retries.** Both clients follow one rule. Before the deadline, a call that failed with
   `UNAVAILABLE` (a pod went away, also in the middle of its answer, or a partition is failing over) is tried
   again on another pod when that is safe. There are at most 4 tries, with growing waits between them (50 ms,

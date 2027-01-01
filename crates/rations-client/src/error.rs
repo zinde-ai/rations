@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use rations_proto::{TIME_LIMIT, TIME_LIMIT_QUERY};
 use tonic::{Code, Status};
 
 /// A call's result.
@@ -14,6 +15,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Error {
     code: Code,
     message: String,
+    /// Whether the server says that the `timeout_ms` of the query passed.
+    query_timeout: bool,
 }
 
 impl Error {
@@ -22,6 +25,7 @@ impl Error {
         Error {
             code,
             message: message.into(),
+            query_timeout: false,
         }
     }
 
@@ -50,6 +54,21 @@ impl Error {
     pub fn is_invalid_argument(&self) -> bool {
         self.code == Code::InvalidArgument
     }
+
+    /// The server ended the search or the aggregation because its `timeout_ms` passed. `false` for every
+    /// other [`Code::DeadlineExceeded`]: the time of the client's call passed
+    /// ([`ClientConfig::timeout`](crate::ClientConfig::timeout)), or a pod did not answer in time.
+    ///
+    /// ```
+    /// use rations_client::Error;
+    /// use tonic::Code;
+    ///
+    /// // The server says so beside the code and the text.
+    /// assert!(!Error::new(Code::DeadlineExceeded, "no answer").is_query_timeout());
+    /// ```
+    pub fn is_query_timeout(&self) -> bool {
+        self.query_timeout
+    }
 }
 
 impl fmt::Display for Error {
@@ -62,6 +81,10 @@ impl std::error::Error for Error {}
 
 impl From<Status> for Error {
     fn from(status: Status) -> Error {
-        Error::new(status.code(), status.message())
+        let limit = status.metadata().get(TIME_LIMIT);
+        Error {
+            query_timeout: limit.is_some_and(|limit| limit == TIME_LIMIT_QUERY),
+            ..Error::new(status.code(), status.message())
+        }
     }
 }

@@ -67,6 +67,7 @@ mod loading;
 pub mod memory;
 pub mod metrics;
 mod orphan;
+mod query_limit;
 mod rations_service;
 mod replication;
 mod reply_limit;

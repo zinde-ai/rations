@@ -87,7 +87,9 @@ func LimitRows(offset, count uint64) Step {
 // AggregateOptions are the options of an aggregation: the pipeline and what is around it. nil
 // means no steps.
 type AggregateOptions struct {
-	// Timeout is the requested query time limit. The current server validates it only.
+	// Timeout is the longest the server works on the query, waiting included. When it passes, the call
+	// fails without rows or a cursor and IsQueryTimeout is true for the error; the call is not tried
+	// again. Reading an open cursor has no such limit.
 	// Positive durations below one millisecond are sent as one millisecond. Zero leaves it out.
 	Timeout time.Duration
 	// Steps run in this order.

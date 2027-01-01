@@ -18,20 +18,22 @@ use crate::convert::{self, status_from};
 use crate::gate::{Pass, Touches};
 use crate::orphan::no_master;
 use crate::pb;
+use crate::query_limit::QueryLimit;
 use crate::route::version_in;
 use crate::Node;
 
 /// Runs a library call on the blocking pool so it cannot stall the async runtime. It runs to its end
-/// also when the caller gives up, so it keeps the call's place under the limit of calls until then.
+/// also when the caller gives up, so it keeps the call's place under the limit of calls until then. Only
+/// the work of a query with a time limit ends at that, and never begins after it ([`QueryLimit`]).
 pub(crate) async fn blocking<T, F>(f: F) -> Result<T, Status>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, Status> + Send + 'static,
 {
-    let place = Place::current();
+    let (place, limit) = (Place::current(), QueryLimit::current());
     tokio::task::spawn_blocking(move || {
         let _place = place;
-        f()
+        limit.run(f)
     })
     .await
     .map_err(|e| Status::internal(format!("server task failed: {e}")))?

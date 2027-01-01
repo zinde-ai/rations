@@ -51,6 +51,11 @@ impl Place {
     }
 }
 
+/// `work` for a task of its own that keeps the place of the call it is for until it ends.
+pub(crate) fn in_place<F: Future>(work: F) -> impl Future<Output = F::Output> {
+    PLACE.scope(Place::current(), work)
+}
+
 /// Runs a write of several steps to its end, also when the call that asked for it is given up: a
 /// future that is dropped with its call would take the steps that are left with it. Keeps the call's
 /// place until then.
@@ -59,7 +64,7 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    tokio::spawn(PLACE.scope(Place::current(), write))
+    tokio::spawn(in_place(write))
         .await
         .map_err(|e| Status::internal(format!("server task failed: {e}")))
 }

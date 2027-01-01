@@ -12,6 +12,7 @@ use super::{
 use crate::commands::reply::Reply as CommandReply;
 use crate::commands::target::Call;
 use crate::commands::{cursor, index};
+use crate::query_limit::QueryLimit;
 use crate::{pb, Node};
 
 /// `@name` for a field written with or without its `@`.
@@ -222,12 +223,16 @@ pub(crate) async fn aggregate(
     let Some((first, rest)) = list.split_first() else {
         return Err(unexpected("aggregate", &reply));
     };
-    Ok(pb::AggregateResponse {
+    // Many rows take a while to shape, before and after this.
+    QueryLimit::current().check()?;
+    let response = pb::AggregateResponse {
         total: total(first)?,
         rows: rows(rest)?,
         index,
         warnings: warnings(&unread),
-    })
+    };
+    QueryLimit::current().check()?;
+    Ok(response)
 }
 
 /// A batch of a cursor of `index`: `[[total, rows…], id]`, with its `warnings`.
@@ -267,6 +272,7 @@ pub(crate) async fn aggregate_cursor(
     let words = aggregate_words(aggregate)?;
     let cursor = cursor_words(&r);
     let (index, unread) = run_on_unread(node, Call::Aggregate, &target, &words, &cursor).await?;
+    // The cursor is open now: the time limit may not end the call any more.
     batch(index, &answered(&unread)?, warnings(&unread))
 }
 

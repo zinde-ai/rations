@@ -8,6 +8,7 @@ use tonic::{Code, Status};
 
 use super::{analyzers, bytes_of, items, run_on, target, unexpected, Reply};
 use crate::commands::target::Call;
+use crate::query_limit::QueryLimit;
 use crate::{pb, Node};
 
 /// A bound of a numeric filter as the wire writes it.
@@ -381,5 +382,7 @@ pub(crate) async fn search(
     };
     let words = search_words(&request, &analyzers)?;
     let (index, reply) = run_on(node, Call::Search, &target, &words, &[]).await?;
-    response(&request, index, &reply)
+    let response = response(&request, index, &reply)?;
+    QueryLimit::current().check()?;
+    Ok(response)
 }

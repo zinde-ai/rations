@@ -243,6 +243,9 @@ them.
   Wait until every pod supports `fold_accents` before using it in a custom analyzer. Earlier
   versions reject snapshots and write log entries with that filter. Drop indexes that define it
   before rolling back and use snapshots and logs that the earlier version can read.
+- **During the rolling update from a version that does not enforce the time limit of a query**, a pod of that version
+  runs its part of a query to the end. The client still gets `DEADLINE_EXCEEDED` at the limit if it asked a new pod. An old pod
+  that is asked enforces no `timeout_ms`.
 - **During the rolling update from a version that cuts a whole word into grams**, the pods answer differently
   for words over 256 characters on `ngram` and `edge_ngram` fields: a new pod looks only at the first 256
   characters of such a word, in the records and in the search. It ends with the last pod, as each pod builds its
@@ -745,7 +748,8 @@ clients give the error to the app and do not try again. With [metrics](#metrics)
   - A client that stops reading a large reply holds its place, and the server sets no time limit on that.
   - A call that its client gave up, or whose deadline passed, counts until the work that it began on the pod has ended. So
     short deadlines on slow calls, followed by new tries, can fill the limit. Work that the call passed on to another pod
-    is not counted there and runs on. A write of several steps that was given up is run to its end, so it may still
+    is not counted there and runs on. A search, an aggregation or the opening of a cursor ends on every pod at the
+    deadline or at its `timeout_ms`, so a slow query does not go on for long after its client has the error. A write of several steps that was given up is run to its end, so it may still
     change data after its client saw the error.
   - Let the app make fewer calls at once, and wait before it sends one again.
   - If one pod refuses and others do not, look whether the clients spread their calls (see [Connect an app](#connect-an-app)).

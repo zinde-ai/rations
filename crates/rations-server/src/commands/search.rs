@@ -14,13 +14,14 @@ use rations::query::QueryResult;
 use rations::score::{Explain, ScoreStats};
 pub use rations::search::Search;
 pub(crate) use rations::search::{Content, Scores, SortKey};
+use rations::wire::{decode_parts, encode_parts, limit, SHOULD_WORD, TEXT_WORD};
 pub(crate) use rations::wire::{
     parse_search, parse_search_internal, parse_search_internal_scored, parse_search_scored,
 };
-use rations::wire::{SHOULD_WORD, TEXT_WORD};
 
 use super::index::{self, IndexDef};
 use super::reply::{Reply, REFUSED};
+use crate::query_limit::QueryLimit;
 use crate::reply_limit::{search_error, LIMITED_PARTS};
 use crate::route::{one_table, Route};
 use crate::Node;
@@ -46,7 +47,9 @@ pub(crate) fn parts_local(node: &crate::Node, args: &[Vec<u8>]) -> Result<Reply,
     let (args, other_groups) = same_definition(def, args)?;
     // The pod that merges adds the statistics of every partition last (T176).
     let (args, stats) = split_stats(&args);
-    let search = parse_search_scored(def, args, stats).map_err(Reply::refused)?;
+    let mut search = parse_search_scored(def, args, stats).map_err(Reply::refused)?;
+    let deadline = QueryLimit::current().deadline();
+    limit(&mut search.query, deadline);
     if other_groups && search.token_definition().is_some() {
         return Err(changing());
     }
@@ -61,7 +64,7 @@ pub(crate) fn parts_local(node: &crate::Node, args: &[Vec<u8>]) -> Result<Reply,
         false => view.query_parts(&search.query),
     }
     .map_err(search_error)?;
-    Ok(Reply::Bulk(parts.encode()))
+    Ok(Reply::Bulk(encode_parts(&parts, deadline)?))
 }
 
 /// The word before the fingerprint of the definition that the pod that merges read a search with.
@@ -194,7 +197,9 @@ pub(crate) fn stats_local(node: &crate::Node, args: &[Vec<u8>]) -> Result<Reply,
         .find(|d| d.name == name)
         .ok_or_else(|| missing(&name))?;
     let (args, other_groups) = same_definition(def, args)?;
-    let search = parse_search_scored(def, &args, None).map_err(Reply::refused)?;
+    let mut search = parse_search_scored(def, &args, None).map_err(Reply::refused)?;
+    let deadline = QueryLimit::current().deadline();
+    limit(&mut search.query, deadline);
     if other_groups && search.token_definition().is_some() {
         return Err(changing());
     }
@@ -205,7 +210,8 @@ pub(crate) fn stats_local(node: &crate::Node, args: &[Vec<u8>]) -> Result<Reply,
     let stats = node
         .view(collection)
         .score_stats_for(&search.query)
-        .map_err(|e| Reply::err(e.to_string()))?;
+        .map_err(search_error)?;
+    deadline.check()?;
     Ok(Reply::Bulk(stats.encode()))
 }
 
@@ -221,6 +227,7 @@ async fn gather_stats(
     work(args, move || {
         let mut total = ScoreStats::new();
         for reply in replies {
+            QueryLimit::current().deadline().check()?;
             match reply {
                 Reply::Bulk(blob) => total.merge(
                     &ScoreStats::decode(&blob)
@@ -285,7 +292,7 @@ pub(super) async fn work<T: Send + 'static>(
         .unwrap_or_else(|status| Err(super::keys::status_reply(&status, false)))
 }
 
-/// Reads a client's search, to be scored with `stats` if given.
+/// Reads a client's search, to be scored with `stats` if given, under the time limit of the call.
 async fn parse(
     def: &IndexDef,
     args: &[Vec<u8>],
@@ -295,12 +302,14 @@ async fn parse(
     work(args, move || {
         #[cfg(test)]
         PARSED.set(PARSED.get() + 1);
-        match stats {
+        let read = match stats {
             None => parse_search(&def, &words),
             // Accepted before, without them.
             Some(_) => parse_search_scored(&def, &words, stats),
-        }
-        .map_err(Reply::refused)
+        };
+        let mut search = read.map_err(Reply::refused)?;
+        limit(&mut search.query, QueryLimit::current().deadline());
+        Ok(search)
     })
     .await
 }
@@ -361,8 +370,8 @@ async fn run_by(
     let max = node.reply_limit();
     let answer = work(args, move || {
         QueryParts::merge_within(parts, &search.query, max)
-            .map(|result| render(&search, &result, stats.as_deref()))
             .map_err(search_error)
+            .and_then(|result| render(&search, &result, stats.as_deref()))
     });
     answer.await.unwrap_or_else(|error| error)
 }
@@ -386,11 +395,12 @@ pub(crate) async fn gather(
 ) -> Result<Vec<QueryParts>, Reply> {
     let mut command = args.to_vec();
     command[0] = internal.to_vec();
+    let deadline = QueryLimit::current().deadline();
     let mut parts = Vec::new();
     for reply in index::partitions_of(node, route, &command, index::Asks::Read).await {
         match reply {
             Reply::Bulk(blob) => {
-                parts.push(QueryParts::decode(&blob).map_err(|e| Reply::err(e.to_string()))?);
+                parts.push(decode_parts(&blob, deadline).map_err(search_error)?);
             }
             Reply::Error(text) => return Err(partition_error(text)),
             _ => return Err(Reply::err("unexpected reply from a partition")),
@@ -488,8 +498,13 @@ fn sort_key_reply(key: &SortKey) -> Reply {
 
 /// The reply of a search. The RESP2 shape, the one the typed call reads, starts with the total; a
 /// page with a token starts with an array of the total and the token instead, which no document
-/// can be taken for.
-fn render(search: &Search, result: &QueryResult, stats: Option<&ScoreStats>) -> Reply {
+/// can be taken for. Fails once the time limit of the call has passed.
+fn render(
+    search: &Search,
+    result: &QueryResult,
+    stats: Option<&ScoreStats>,
+) -> Result<Reply, Reply> {
+    let deadline = QueryLimit::current().deadline();
     let content = &search.content;
     let keys_only = *content == Content::Keys;
     let total = Reply::Integer(result.total as i64);
@@ -499,6 +514,8 @@ fn render(search: &Search, result: &QueryResult, stats: Option<&ScoreStats>) -> 
     }];
     let mut three = Vec::new();
     for row in &result.rows {
+        // For each, as the fragments of one may take long.
+        deadline.check()?;
         let key = &row.key;
         // `RETURN`, then `SUMMARIZE` and `HIGHLIGHT` (T168).
         let fields = search.fields_of(row, stats);
@@ -533,7 +550,7 @@ fn render(search: &Search, result: &QueryResult, stats: Option<&ScoreStats>) -> 
         map.push((status("values"), Reply::Array(Vec::new())));
         three.push(Reply::Map(map));
     }
-    Reply::ByProto(
+    Ok(Reply::ByProto(
         Box::new(Reply::Array(two)),
         Box::new(Reply::Map(vec![
             (status("attributes"), Reply::Array(Vec::new())),
@@ -542,7 +559,7 @@ fn render(search: &Search, result: &QueryResult, stats: Option<&ScoreStats>) -> 
             (status("total_results"), Reply::Integer(result.total as i64)),
             (status("warning"), Reply::Array(Vec::new())),
         ])),
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -587,16 +604,16 @@ mod tests {
         let search =
             outcome("FT.SEARCH ix * NOCONTENT WITHSCORES WITHSORTKEYS SORTBY price").unwrap();
         assert_eq!(
-            keys::shown(&render(&search, &result, None)),
+            keys::shown(&render(&search, &result, None).unwrap()),
             "[ :2 $d:1 $1 $#0.10000000000000001 $d:2 $1 nil ]"
         );
         // EXPLAINSCORE nests the score with an explanation.
         let explained = outcome("FT.SEARCH ix * NOCONTENT WITHSCORES EXPLAINSCORE").unwrap();
-        let two = keys::shown(&render(&explained, &result, None));
+        let two = keys::shown(&render(&explained, &result, None).unwrap());
         assert!(two.starts_with("[ :2 $d:1 [ $1 [ +Final score"), "{two}");
         // WITHSORTKEYS without SORTBY: nil keys.
         let unsorted = outcome("FT.SEARCH ix * NOCONTENT WITHSORTKEYS").unwrap();
-        assert!(keys::shown(&render(&unsorted, &result, None)).ends_with("$d:2 nil ]"));
+        assert!(keys::shown(&render(&unsorted, &result, None).unwrap()).ends_with("$d:2 nil ]"));
     }
 
     /// [`split_stats`] reads the end of a message as the version before does, so this holds for the

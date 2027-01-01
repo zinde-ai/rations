@@ -53,6 +53,12 @@
 // so do that for every kind of call, as after a connection that could not be opened. Only a pod
 // that is loading its snapshot sends it, and pods do not pass it on.
 //
+// Time limit of a query: Search, Aggregate and AggregateCursor end on every partition once their
+// `timeout_ms` or the deadline of the call has passed, whichever comes first. The answer is then
+// DEADLINE_EXCEEDED, without rows and without an open cursor. The metadata key "rations-time-limit" says
+// which one passed: "timeout_ms" or "client_deadline". A DEADLINE_EXCEEDED without the key says that
+// something else took too long, such as a pod that did not answer.
+//
 // Message size: gRPC's default decode limit of 4 MiB applies; a larger message fails with
 // OUT_OF_RANGE and nothing in it is stored. Keep WriteBatch messages small and stream
 // several. A WriteBatch that ends in an error (unknown collection, bad acks, a cancelled

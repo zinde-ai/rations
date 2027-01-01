@@ -53,6 +53,12 @@
 // so do that for every kind of call, as after a connection that could not be opened. Only a pod
 // that is loading its snapshot sends it, and pods do not pass it on.
 //
+// Time limit of a query: Search, Aggregate and AggregateCursor end on every partition once their
+// `timeout_ms` or the deadline of the call has passed, whichever comes first. The answer is then
+// DEADLINE_EXCEEDED, without rows and without an open cursor. The metadata key "rations-time-limit" says
+// which one passed: "timeout_ms" or "client_deadline". A DEADLINE_EXCEEDED without the key says that
+// something else took too long, such as a pod that did not answer.
+//
 // Message size: gRPC's default decode limit of 4 MiB applies; a larger message fails with
 // OUT_OF_RANGE and nothing in it is stored. Keep WriteBatch messages small and stream
 // several. A WriteBatch that ends in an error (unknown collection, bad acks, a cancelled
@@ -4768,7 +4774,9 @@ type AggregateRequest struct {
 	Verbatim bool              `protobuf:"varint,6,opt,name=verbatim,proto3" json:"verbatim,omitempty"`
 	// Each row starts with its document's score as `__score`.
 	AddScores bool `protobuf:"varint,7,opt,name=add_scores,json=addScores,proto3" json:"add_scores,omitempty"`
-	// Accepted and not enforced.
+	// The time limit of the query in milliseconds, 0 or none: no limit. It counts from the moment the
+	// pod gets the call, with all waiting, and ends the work on every partition. See "Time limit of a
+	// query" at the top.
 	TimeoutMs *uint64 `protobuf:"varint,8,opt,name=timeout_ms,json=timeoutMs,proto3,oneof" json:"timeout_ms,omitempty"`
 	// Words are looked for in these text fields only.
 	InFields []string `protobuf:"bytes,9,rep,name=in_fields,json=inFields,proto3" json:"in_fields,omitempty"`
@@ -6127,7 +6135,9 @@ type SearchRequest struct {
 	// The language of the stems of the query: `english` is the only one. The `language` of `text`
 	// chooses the version of a field.
 	Language string `protobuf:"bytes,21,opt,name=language,proto3" json:"language,omitempty"`
-	// Accepted and not enforced.
+	// The time limit of the query in milliseconds, 0 or none: no limit. It counts from the moment the
+	// pod gets the call, with all waiting, and ends the work on every partition. See "Time limit of a
+	// query" at the top.
 	TimeoutMs *uint64 `protobuf:"varint,22,opt,name=timeout_ms,json=timeoutMs,proto3,oneof" json:"timeout_ms,omitempty"`
 	// Asks for a token with the page, to continue after it with `after`. An index without a text
 	// field then lists by key when there is no `sort_by`. While the definition of the index is

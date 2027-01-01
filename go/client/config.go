@@ -206,6 +206,13 @@ func (c config) serviceConfig() (string, error) {
 // top of the proto file).
 const notStartedKey = "rations-not-started"
 
+// timeLimitKey is the metadata key of a DEADLINE_EXCEEDED with which the server ended a query at its time
+// limit (see the top of the proto file).
+const timeLimitKey = "rations-time-limit"
+
+// timeLimitQuery is the value of timeLimitKey when that limit was the query's own Timeout.
+const timeLimitQuery = "timeout_ms"
+
 // tries is what gRPC reports about the tries of one call (countTries).
 type tries struct {
 	begun atomic.Int32
@@ -257,6 +264,9 @@ func (c config) retry(ctx context.Context, method string, req, reply any, conn *
 	for first := true; ; first = false {
 		var trailer metadata.MD
 		err := invoke(ctx, method, req, reply, conn, append(slices.Clone(opts), grpc.Trailer(&trailer))...)
+		if hasCode(err, codes.DeadlineExceeded) && slices.Contains(trailer.Get(timeLimitKey), timeLimitQuery) {
+			return &queryTimeoutError{err}
+		}
 		if !hasCode(err, codes.Unavailable) || int(made.begun.Load()) >= c.maxAttempts {
 			return err
 		}
