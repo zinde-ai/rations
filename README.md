@@ -1,5 +1,9 @@
 # rations
 
+> **Beta: not ready for production yet.** Rations is under active development. APIs, the gRPC contract,
+> the snapshot format and behaviour can change without notice, and it has not had production use.
+> Try it, and tell us what you find, but do not rely on it for data you cannot lose.
+
 An in-memory search and aggregation engine for structured records. It is a **Rust library**, a **Go
 library**, and a **gRPC server** you run on Kubernetes with Rust and Go clients.
 
