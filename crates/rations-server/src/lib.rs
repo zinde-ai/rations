@@ -66,6 +66,7 @@ mod kube_slots;
 mod loading;
 pub mod memory;
 pub mod metrics;
+mod orphan;
 mod rations_service;
 mod replication;
 mod reply_limit;
@@ -428,8 +429,11 @@ pub struct Node {
     due_until: Mutex<u64>,
     /// The LSN of the master's log this replica has applied up to (0: nothing yet).
     pub(crate) applied_lsn: AtomicU64,
-    /// Set once the replica has caught up with its master for the first time.
+    /// Whether the replica is in sync with its master ([`Node::is_synced`]). Changes only with
+    /// `orphan` locked.
     pub(crate) synced: AtomicBool,
+    /// Set while a replica that was in sync has lost its master ([`orphan`]).
+    pub(crate) orphan: Mutex<Option<orphan::Orphan>>,
     /// The LSN of another partition's log up to which, not including it, this master's copy of its
     /// slots has everything. 0: the full sync is not loaded; 1: it is, and that log is empty.
     pub(crate) copied_next: AtomicU64,
@@ -551,6 +555,7 @@ impl Node {
             cursors: commands::cursor::Cursors::default(),
             applied_lsn: AtomicU64::new(0),
             synced: AtomicBool::new(false),
+            orphan: Mutex::new(None),
             copied_next: AtomicU64::new(0),
             full_syncs: AtomicU64::new(0),
             memory: None,
@@ -1187,8 +1192,9 @@ impl Node {
     }
 
     /// `true` while this replica is in sync with its current master: it has caught up, and
-    /// stays so until it disconnects, loads a snapshot or steps down (it serves `REPLICA_OK`
-    /// reads, and the health service reports ready, only meanwhile). Always `false` on a master.
+    /// stays so until it disconnects, loads a snapshot or steps down. Always `false` on a master.
+    /// A replica with elections that was in sync when it lost its master is no longer, but it serves
+    /// `REPLICA_OK` reads and stays ready, as one in sync does, until it follows the next master.
     pub fn is_synced(&self) -> bool {
         self.synced.load(Ordering::Acquire)
     }
@@ -1316,8 +1322,9 @@ impl Node {
     }
 
     /// Checks that this node can serve a read; `replica_ok` is the read preference.
-    /// A master serves both preferences; a replica only `REPLICA_OK`, and only once it
-    /// has caught up.
+    /// A master serves both preferences; a replica only `REPLICA_OK`, and only if it is in sync or
+    /// was when it lost its master. A read for the master that it answers because there is none
+    /// ([`stand_in`](Self::stand_in)) counts as `REPLICA_OK`.
     pub(crate) fn check_read(&self, replica_ok: bool) -> Result<(), Status> {
         {
             let cluster = self.cluster.read();
@@ -1334,7 +1341,7 @@ impl Node {
                 "this node is a replica; read with read preference REPLICA_OK or ask the master",
             ));
         }
-        if !self.is_synced() {
+        if !self.is_current() {
             return Err(Status::unavailable("this replica has not caught up yet"));
         }
         Ok(())
@@ -1348,9 +1355,11 @@ pub(crate) fn restoring_status() -> Status {
     )
 }
 
-/// Whether the node is ready: a master that is not restoring, or a replica in sync.
+/// Whether the node is ready: a master that is not restoring, or a replica that is in sync or was
+/// when it lost its master.
 fn is_ready(node: &Node) -> bool {
-    !node.is_restoring() && (node.is_master() || node.is_synced())
+    // In this order: a replica that is promoted is a master before it stops being the other.
+    !node.is_restoring() && (node.is_current() || node.is_master())
 }
 
 /// The names in the health service that serve only while the node is ready; the first is the
@@ -1367,7 +1376,8 @@ fn ready_services() -> [&'static str; 4] {
 
 /// Keeps the health status of the overall server and of the `Data` and `Admin` services in
 /// line with whether the node is ready, until `stop` turns `true`: a master that
-/// is not restoring, or a replica that is in sync. `Replication` stays serving.
+/// is not restoring, or a replica with complete data ([`Node::is_current`]). `Replication` stays
+/// serving.
 async fn follow_readiness(
     node: Arc<Node>,
     reporter: tonic_health::server::HealthReporter,
@@ -1427,9 +1437,9 @@ pub async fn serve(
     }
     // Replication streams never end by themselves: tell them when to stop.
     let (stop_streams, stop) = tokio::sync::watch::channel(false);
-    // A master that is still loading its data from S3, and a replica that is not in sync, are
+    // A master that is still loading its data from S3, and a replica without complete data, are
     // not ready: the overall status and the client services follow
-    // `Node::is_restoring` and `Node::is_synced`. Replication stays up (it refuses by
+    // `Node::is_restoring` and `Node::is_current`. Replication stays up (it refuses by
     // itself), so peers can tell "restoring" from "gone".
     tokio::spawn(follow_readiness(
         Arc::clone(&node),

@@ -111,7 +111,8 @@ func New(ctx context.Context, target string, opts ...Option) (*Client, error) {
 			grpc.MaxRetryRPCBufferSize(
 				min(cfg.maxMessageBytes, math.MaxInt-retryHeaderBytes)+retryHeaderBytes),
 		),
-		grpc.WithChainUnaryInterceptor(cfg.retryNotStarted),
+		grpc.WithChainUnaryInterceptor(cfg.retry),
+		grpc.WithStatsHandler(countTries{}),
 		grpc.WithConnectParams(grpc.ConnectParams{
 			Backoff: backoffConfig(cfg),
 			// A pod that is down is tried again soon; pods come back fast in Kubernetes.

@@ -14,11 +14,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/resolver"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -363,5 +365,41 @@ func TestSearchWithALargePageTokenIsRetried(t *testing.T) {
 		if !slices.Equal(fake.after, []int{size, size}) {
 			t.Fatalf("a token of %d bytes, %d options: the calls had %v", size, len(tc.opts), fake.after)
 		}
+	}
+}
+
+// A pod that begins every answer and dies gets no more calls than the client may try.
+func TestABrokenAnswerCountsAsATry(t *testing.T) {
+	for _, kind := range []string{"HashGet", "HashIncrement"} {
+		var calls atomic.Int32
+		server := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+			calls.Add(1)
+			if err := stream.SendHeader(metadata.Pairs("begun", "1")); err != nil {
+				return err
+			}
+			return status.Error(codes.Unavailable, "gone")
+		}))
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() { _ = server.Serve(listener) }()
+		c, err := New(context.Background(), listener.Addr().String(), WithMaxAttempts(3))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := int32(3)
+		if kind == "HashGet" {
+			_, _, err = c.HashGet(context.Background(), "k", "f")
+		} else {
+			// It may have been carried out.
+			want = 1
+			_, err = c.HashIncrement(context.Background(), "k", "f", 1)
+		}
+		if n := calls.Load(); n != want || !IsUnavailable(err) {
+			t.Errorf("%s: %d calls, want %d, and %v", kind, n, want, err)
+		}
+		_ = c.Close()
+		server.Stop()
 	}
 }

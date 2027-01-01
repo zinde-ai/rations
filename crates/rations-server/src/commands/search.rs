@@ -217,7 +217,7 @@ async fn gather_stats(
 ) -> Result<(ScoreStats, Vec<u8>), Reply> {
     let mut command = args.to_vec();
     command[0] = b"FT._STATS".to_vec();
-    let replies = index::partitions_of(node, route, &command).await;
+    let replies = index::partitions_of(node, route, &command, index::Asks::Read).await;
     work(args, move || {
         let mut total = ScoreStats::new();
         for reply in replies {
@@ -387,7 +387,7 @@ pub(crate) async fn gather(
     let mut command = args.to_vec();
     command[0] = internal.to_vec();
     let mut parts = Vec::new();
-    for reply in index::partitions_of(node, route, &command).await {
+    for reply in index::partitions_of(node, route, &command, index::Asks::Read).await {
         match reply {
             Reply::Bulk(blob) => {
                 parts.push(QueryParts::decode(&blob).map_err(|e| Reply::err(e.to_string()))?);

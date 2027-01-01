@@ -822,8 +822,8 @@ themselves, and a pod that dies meanwhile loses nothing.
   - **A change waits while it could stop the only pod that has the keys.** With two or more replicas the controller changes a
     StatefulSet only if another pod than the first one that Kubernetes stops is the master or a replica in sync, and
     is not about to be stopped for the change before. Without an answer of the cluster the change waits, and also while no
-    pod is ready, for at most 60 s: a replica that is about to lead is not ready either. So a template whose pods do not
-    start can be corrected. With one replica nothing waits. Helm's own partitions have no such guard.
+    pod is ready, for at most 60 s: a pod that has the keys may just not be ready, such as a master that could not renew
+    its lease for a moment. So a template whose pods do not start can be corrected. With one replica nothing waits. Helm's own partitions have no such guard.
   - The addresses of the pods of Helm's partitions always come from `<release>-layout`, also for the pods of an added
     partition, because nobody keeps `<release>-layout-added` up to date while `autoGrow` is off.
   - The controller deletes nothing. `helm uninstall` deletes the added partitions by a Job, but not their volumes, and that
@@ -918,7 +918,12 @@ themselves, and a pod that dies meanwhile loses nothing.
   order, in rounds of at most 1,024, so other calls get their turn. If a partition cannot be reached the
   call fails with `UNAVAILABLE` and what was written stays; the same call may be sent again.
 - **Reads** go to the master by default, or to any in-sync replica when the caller allows it, so
-  more replicas spread search load only for callers that allow it.
+  more replicas spread search load only for callers that allow it. While no master leads, a replica
+  that had caught up answers every read: searches, aggregations and reads of single records. No
+  setting or change in the app is needed. **Such an answer may miss the last writes**, also those of the
+  caller, and nothing in it says so. As soon as a new master leads, reads go to it. Writes, index
+  changes and everything that reads for a change still need the master. The rules are in 8.3, "A replica
+  that lost its master".
 - **Write acks:** `NONE` (returns when the master has the request), `LEADER` (default; the master
   applied it), `ALL` (the master and every in-sync replica applied it; fails with
   `NOT_ENOUGH_REPLICAS` below `min_insync_replicas`). A replica is in sync while within
@@ -1037,7 +1042,27 @@ themselves, and a pod that dies meanwhile loses nothing.
   - A replica that may not take a lease that has run out or was released is no longer eligible, so the restore
     paths are open to it.
   - While the lease is live, a replica is ready while its verdict "in sync" is younger than `replica_lag_max`,
-    or names the renewal that the lease shows.
+    or names the renewal that the lease shows. One that lost its master stays ready too, see below.
+- **A replica that lost its master** is one that was in sync when its stream from the master ended. Only pods with
+  elections have this state.
+  - **It answers the reads that are for the master**, but only if the pod that asks first looked for the master among
+    the pods of the partition, found none, and says so in its request. Any other pod refuses such a read, and so
+    does a pod of an older version, which ignores the remark. The pod that asks takes the first such replica
+    that answers, not the one with the newest data.
+  - **As soon as a master feeds it again it refuses them.** It takes `REPLICA_OK` reads all the while, also while it
+    catches up.
+  - **It stays ready**, because clients find only ready pods. It is ready until it must replace its data by a full sync
+    or a restore, cannot follow the master or its slot table, or is cut off from a master that lives.
+  - **Cut off from a master that lives**, it stops to answer after one lease duration: then it still sees new renewals
+    in the lease. A new term gives it another lease duration to find the new master. It compares no clocks.
+  - **If no replica may take over**, the replicas go on answering until a pod leads or they must replace their data.
+  - **It is not in sync.** The state counts neither for write acks, nor for what `ClusterStatus` shows as in sync,
+    nor for who may take over.
+  - The slots are checked as for every read. If it is in doubt who has a slot, the read is `UNAVAILABLE`.
+- **Pods notice a silent pod within about 5 s.** While a call is under way on a connection to another pod, they ping it after
+  2 s without a message, and close one whose ping has no answer within 3 s. A read then goes to another pod, and for a while a
+  pod that was lost so holds up a read by at most 0.5 s before others are asked too. A write or another
+  call that must not run twice is not sent again: it fails, and may have been applied.
 - **Clean shutdown:** within the drain time the master also waits until every replica in sync was told that the
   master waits for it until the end of the window of its last renewal. If the time ends first, it releases the
   lease all the same.

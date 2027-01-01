@@ -38,7 +38,8 @@
 //                                         been applied
 //   unknown acks value                    INVALID_ARGUMENT
 //   write or MASTER read sent to a
-//     replica                             FAILED_PRECONDITION
+//     replica                             FAILED_PRECONDITION; while no master leads, the
+//                                         pods have a replica answer the read
 //   REPLICA_OK read on a replica that
 //     has not caught up yet               UNAVAILABLE
 //   write to a master that cannot renew
@@ -61,6 +62,9 @@
 // FAILED_PRECONDITION. They serve reads with read preference REPLICA_OK; MASTER (or
 // unspecified) reads get FAILED_PRECONDITION, and REPLICA_OK reads get UNAVAILABLE until
 // the replica has caught up with its master once. A master serves both preferences.
+// While no master leads, a replica that had caught up also answers the MASTER reads that
+// another pod passes on to it. Such an answer may miss the last writes. Writes fail until a
+// new master leads, and reads go to that one as soon as it does.
 //
 // A nearly full partition: while the memory in use on a partition's master is above a share of its
 // memory limit (--memory-guard-percent), it refuses every call that adds data or may, an
@@ -181,7 +185,8 @@ func (Acks) EnumDescriptor() ([]byte, []int) {
 }
 
 // Where a read may be served from. Single node: only UNSPECIFIED (MASTER)
-// and MASTER are accepted.
+// and MASTER are accepted. Cluster: a MASTER read may miss the last writes while no master
+// leads, because a replica answers it then.
 type ReadPreference int32
 
 const (

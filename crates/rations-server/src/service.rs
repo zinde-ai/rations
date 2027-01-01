@@ -16,6 +16,7 @@ use crate::AckLevel;
 
 use crate::convert::{self, status_from};
 use crate::gate::{Pass, Touches};
+use crate::orphan::no_master;
 use crate::pb;
 use crate::route::version_in;
 use crate::Node;
@@ -44,7 +45,7 @@ where
 /// with an index change that has queued up since.
 pub(crate) async fn blocking_indexed<T, F>(
     node: &Arc<Node>,
-    ask_again: fn(&Node) -> Result<(), Status>,
+    ask_again: impl Fn(&Node) -> Result<(), Status> + Copy + Send + 'static,
     mut f: F,
 ) -> Result<T, Status>
 where
@@ -397,9 +398,10 @@ impl pb::data_server::Data for DataService {
         &self,
         request: Request<pb::GetRequest>,
     ) -> Result<Response<pb::GetResponse>, Status> {
+        let found_none = no_master(request.metadata());
         let req = request.into_inner();
-        self.node
-            .check_read(convert::read_preference(req.read_preference)?)?;
+        let replica_ok = convert::read_preference(req.read_preference)? || found_none;
+        self.node.check_read(replica_ok)?;
         let record = self
             .with_collection(&req.collection, move |c| Ok(c.with_leaving().get(&req.key)))
             .await?;
@@ -414,9 +416,10 @@ impl pb::data_server::Data for DataService {
         &self,
         request: Request<pb::ExistsRequest>,
     ) -> Result<Response<pb::ExistsResponse>, Status> {
+        let found_none = no_master(request.metadata());
         let req = request.into_inner();
-        self.node
-            .check_read(convert::read_preference(req.read_preference)?)?;
+        let replica_ok = convert::read_preference(req.read_preference)? || found_none;
+        self.node.check_read(replica_ok)?;
         let exists = self
             .with_collection(&req.collection, move |c| {
                 Ok(c.with_leaving().exists(&req.key))
@@ -486,9 +489,10 @@ impl pb::data_server::Data for DataService {
         &self,
         request: Request<pb::TtlRequest>,
     ) -> Result<Response<pb::TtlResponse>, Status> {
+        let found_none = no_master(request.metadata());
         let req = request.into_inner();
-        self.node
-            .check_read(convert::read_preference(req.read_preference)?)?;
+        let replica_ok = convert::read_preference(req.read_preference)? || found_none;
+        self.node.check_read(replica_ok)?;
         let ttl = self
             .with_collection(&req.collection, move |c| Ok(c.with_leaving().ttl(&req.key)))
             .await?;
@@ -546,9 +550,10 @@ impl pb::data_server::Data for DataService {
         &self,
         request: Request<pb::QueryRequest>,
     ) -> Result<Response<pb::QueryResponse>, Status> {
+        let found_none = no_master(request.metadata());
         let req = request.into_inner();
-        self.node
-            .check_read(convert::read_preference(req.read_preference)?)?;
+        let replica_ok = convert::read_preference(req.read_preference)? || found_none;
+        self.node.check_read(replica_ok)?;
         let query = convert::query(&req)?;
         // An aggregation has no limit of its reply.
         let limited = req.group_by.is_empty() && req.reducers.is_empty();
@@ -575,9 +580,10 @@ impl pb::data_server::Data for DataService {
         &self,
         request: Request<pb::CountRequest>,
     ) -> Result<Response<pb::CountResponse>, Status> {
+        let found_none = no_master(request.metadata());
         let req = request.into_inner();
-        self.node
-            .check_read(convert::read_preference(req.read_preference)?)?;
+        let replica_ok = convert::read_preference(req.read_preference)? || found_none;
+        self.node.check_read(replica_ok)?;
         let query = Query::new()
             .filter(convert::filter(req.filter.as_ref())?)
             .count_only();
@@ -896,12 +902,12 @@ mod tests {
         let (runtime, node, _) = master();
         let create = "FT.CREATE goods ON HASH PREFIX 1 g: SCHEMA brand TAG";
         for command in [create, "FT.SYNSET goods makers acme maker"] {
-            let done = runtime.block_on(index::local(&node, words(command), None));
+            let done = runtime.block_on(index::local(&node, words(command), None, false));
             assert_eq!(done.unwrap(), Reply::Simple("OK"), "{command}");
         }
         for key in ["g:1", "g:2"] {
             let set = words(&format!("HSET {key} brand acme"));
-            let done = runtime.block_on(keys::local(&node, set, Access::Add));
+            let done = runtime.block_on(keys::local(&node, set, Access::Add, false));
             assert_eq!(done.unwrap(), Reply::Integer(1));
         }
         (runtime, node)
@@ -914,9 +920,9 @@ mod tests {
     /// Runs the read `command` as the call of another pod does.
     async fn read(node: Arc<Node>, command: &str) -> Result<Reply, Status> {
         if command.starts_with("FT.") {
-            index::local(&node, words(command), None).await
+            index::local(&node, words(command), None, false).await
         } else {
-            keys::local(&node, words(command), Access::Read).await
+            keys::local(&node, words(command), Access::Read, false).await
         }
     }
 

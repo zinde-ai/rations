@@ -5,13 +5,20 @@
 //! it. The router knows the addresses of every partition's pods (in a cluster: headless Service DNS names) and
 //! sends a call to the pod that can answer it:
 //!
-//! * a **write** or a `MASTER` read goes to the partition's master. The router does not
+//! * a **write** or a read for the master goes to the partition's master. The router does not
 //!   need to be told who it is: it tries the pod that answered last, then the others, and a
 //!   replica answers `FAILED_PRECONDITION` ("not the master"), so the first pod that accepts
 //!   is the master. After a failover the old master is unreachable (`UNAVAILABLE`) and the
 //!   next pod to try is the new master as soon as its election is won;
+//! * a **read for the master** that no pod answers as one (`Router::read`) goes to the replicas
+//!   once more, marked with `NO_MASTER`: one that had caught up when it
+//!   lost its master answers it (`crate::orphan`);
 //! * a `REPLICA_OK` read goes to any pod of the partition (they take turns); a replica that
 //!   has not caught up answers `UNAVAILABLE` and the next pod is tried.
+//!
+//! A pod that is gone may close no connection. Every connection with a call is checked with pings
+//! (`PING_AFTER`), so the calls to such a pod end after a few seconds, and the reads after that do
+//! not wait for it (`PATIENCE`).
 //!
 //! A connection that breaks mid-call (`UNKNOWN` or `CANCELLED`) counts as an unreachable pod
 //! for reads and idempotent calls, but not for writes: the master may have applied the write,
@@ -30,13 +37,14 @@
 //! the sender's table, so that pods that briefly hold different ones never answer wrongly; with
 //! [`Router::with_store`] a pod that lacks a table reads it at once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use rations_proto::NOT_STARTED;
 use tokio::sync::Notify;
@@ -60,6 +68,15 @@ pub const MAX_INTERNAL_MESSAGE_BYTES: usize = 1 << 30;
 /// The largest request one pod accepts from another. A client's write of up to 4 MiB is a little
 /// larger when it is forwarded, up to twice its size if it is all empty fields.
 pub(crate) const MAX_FORWARDED_BYTES: usize = 9 << 20;
+
+/// After how much silence a pod asks another one that it has a call to for a sign, and how long it
+/// waits for that before it gives up the connection and the calls on it.
+pub(crate) const PING_AFTER: Duration = Duration::from_secs(2);
+pub(crate) const PING_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long a read waits for a pod that could not be reached the last time before it asks the others
+/// too.
+const PATIENCE: Duration = Duration::from_millis(500);
 
 /// The partition that owns `key` in the first slot table of `partitions` partitions:
 /// `slot_of(key) mod partitions`. `partitions` of 0 counts as 1.
@@ -204,7 +221,7 @@ impl fmt::Debug for Store {
 #[derive(Debug)]
 pub(crate) struct Layout {
     pub(crate) table: Arc<SlotTable>,
-    peers: Vec<Vec<Channel>>,
+    peers: Vec<Vec<Peer>>,
     /// Per partition: the position of the pod that last accepted a master call.
     hints: Vec<AtomicUsize>,
     /// This pod's position among the pods of its partition, if known.
@@ -214,6 +231,14 @@ pub(crate) struct Layout {
     /// Whether there may be records of such slots, which reads over all keys leave out: the
     /// partition held more slots before.
     hides: AtomicBool,
+}
+
+/// A pod that the slot table lists.
+#[derive(Clone, Debug)]
+struct Peer {
+    channel: Channel,
+    /// Whether the connection to it failed at the last read that [`Router::read`] sent there.
+    broken: Arc<AtomicBool>,
 }
 
 impl Layout {
@@ -234,7 +259,7 @@ impl Layout {
             )));
         };
         let member = own.and_then(|own| siblings.iter().position(|pod| pod == own));
-        let known: HashMap<&String, &Channel> = before
+        let known: HashMap<&String, &Peer> = before
             .map(|b| {
                 let addresses = b.table.pods().iter().flatten();
                 addresses.zip(b.peers.iter().flatten()).collect()
@@ -244,8 +269,8 @@ impl Layout {
         for pods in table.pods() {
             let mut channels = Vec::with_capacity(pods.len());
             for address in pods {
-                if let Some(&channel) = known.get(address) {
-                    channels.push(channel.clone());
+                if let Some(&peer) = known.get(address) {
+                    channels.push(peer.clone());
                     continue;
                 }
                 let uri = if address.contains("://") {
@@ -257,8 +282,13 @@ impl Layout {
                     .map_err(|e| RouterError(format!("bad address {address:?}: {e}")))?
                     .connect_timeout(Duration::from_secs(2))
                     .timeout(request_timeout)
+                    .http2_keep_alive_interval(PING_AFTER)
+                    .keep_alive_timeout(PING_TIMEOUT)
                     .tcp_nodelay(true);
-                channels.push(endpoint.connect_lazy());
+                channels.push(Peer {
+                    channel: endpoint.connect_lazy(),
+                    broken: Arc::default(),
+                });
             }
             peers.push(channels);
         }
@@ -376,9 +406,23 @@ impl Router {
         if self.read_unless(|| !self.gate.in_doubt_about(keys)).await {
             Ok(())
         } else {
-            Err(Status::unavailable(
-                "the slot table is being replaced and cannot be read; try again",
-            ))
+            Err(unsettled())
+        }
+    }
+
+    /// As [`settle`](Self::settle) for a pod that answers in place of its master, which would know of
+    /// its own changes of the table: reads the store if a partition waits for slots, as no others
+    /// change their owner.
+    pub(crate) async fn settle_moving(&self) -> Result<(), Status> {
+        let settled = || {
+            let table = self.table();
+            !table.has_waiting() && table.split().is_none()
+        };
+        // Without a store nobody changes the table.
+        if self.store.is_none() || self.read_unless(settled).await {
+            Ok(())
+        } else {
+            Err(unsettled())
         }
     }
 
@@ -527,13 +571,13 @@ impl Router {
         F: FnOnce(Channel) -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        let channel = usize::try_from(partition)
+        let peer = usize::try_from(partition)
             .ok()
             .and_then(|p| self.layout.read().peers.get(p)?.get(member).cloned())
             .ok_or_else(|| {
                 Status::not_found(format!("partition {partition} has no pod {member}"))
             })?;
-        call(channel).await.map_err(|mut status| {
+        call(peer.channel).await.map_err(|mut status| {
             status.metadata_mut().remove(NOT_STARTED);
             status
         })
@@ -561,15 +605,8 @@ impl Router {
         F: Fn(Channel) -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        let index = usize::try_from(partition).unwrap_or(usize::MAX);
-        let pods = route.layout().and_then(|l| l.peers.get(index));
-        let hint = route.layout().and_then(|l| l.hints.get(index));
-        let (Some(pods), Some(hint)) = (pods, hint) else {
-            return Err(Status::invalid_argument(format!(
-                "there is no partition {partition}"
-            )));
-        };
-        let mut last = Status::unavailable(format!("no pod of partition {partition} answered"));
+        let (pods, hint) = pods_of(route, partition)?;
+        let mut last = Status::unavailable("none answered");
         for round in 0..2 {
             if round > 0 {
                 tokio::time::sleep(self.retry_delay).await;
@@ -580,7 +617,7 @@ impl Router {
             };
             for step in 0..pods.len() {
                 let at = (start + step) % pods.len();
-                let answer = call(pods[at].clone()).await;
+                let answer = call(pods[at].channel.clone()).await;
                 if let Some(stale) = answer.as_ref().err().and_then(|s| route.refused(s)) {
                     return Err(stale);
                 }
@@ -591,31 +628,161 @@ impl Router {
                         }
                         return Ok(answer);
                     }
-                    // The call's time is up, at this pod or at that one: no other is asked.
-                    Err(status)
-                        if crate::commands::keys::code_of(&status) == Code::DeadlineExceeded =>
-                    {
-                        return Err(Status::deadline_exceeded(status.message()));
-                    }
-                    Err(status)
-                        if matches!(
-                            status.code(),
-                            Code::Unavailable | Code::FailedPrecondition
-                        ) || (retry_unknown
-                            && matches!(status.code(), Code::Unknown | Code::Cancelled)) =>
-                    {
-                        last = status;
-                    }
-                    Err(status) => return Err(status),
+                    Err(status) => last = skipped(status, retry_unknown)?,
                 }
             }
         }
-        // Whatever the last pod said, to the caller the partition is not available now.
-        Err(Status::unavailable(format!(
-            "no pod of partition {partition} took the call: {}",
-            last.message()
-        )))
+        Err(none_took_it(partition, &last))
     }
+
+    /// Runs the read `call` on the master of `partition`, which is looked for as
+    /// [`call`](Self::call) does. If no pod answers as the master, the replicas are asked once more,
+    /// with `true` for `call`: it then marks its request ([`Route::mark_read`]), and one that has lost
+    /// its master itself answers.
+    ///
+    /// A pod that could not be reached the last time gets [`PATIENCE`]. After that the others are
+    /// asked beside it, and its answer still counts.
+    pub(crate) async fn read<T, F, Fut>(
+        &self,
+        route: &Route,
+        partition: u32,
+        call: F,
+    ) -> Result<T, Status>
+    where
+        F: Fn(Channel, bool) -> Fut,
+        Fut: Future<Output = Result<T, Status>>,
+    {
+        let (pods, hint) = pods_of(route, partition)?;
+        let mut last = Status::unavailable("none answered");
+        let ask = |at: usize, no_master: bool| {
+            let answer = call(pods[at].channel.clone(), no_master);
+            async move { (at, no_master, answer.await) }
+        };
+        for round in 0..2 {
+            if round > 0 {
+                tokio::time::sleep(self.retry_delay).await;
+            }
+            let start = hint.load(Ordering::Relaxed);
+            let mut to_ask: VecDeque<(usize, bool)> = (0..pods.len())
+                .map(|step| ((start + step) % pods.len(), false))
+                .collect();
+            let mut asked = FuturesUnordered::new();
+            // The pod that was asked last, until it has answered or has had its time.
+            let mut awaited: Option<usize> = None;
+            // Those that said that they are not the master, and those that would not stand in for it.
+            let (mut replicas, mut refused) = (Vec::new(), Vec::new());
+            loop {
+                if awaited.is_none() {
+                    if to_ask.is_empty() {
+                        // Every pod was asked for a master.
+                        to_ask.extend(replicas.drain(..).map(|at| (at, true)));
+                    }
+                    if let Some((at, no_master)) = to_ask.pop_front() {
+                        awaited = Some(at);
+                        asked.push(ask(at, no_master));
+                    }
+                }
+                let patient = awaited.is_some_and(|at| !pods[at].broken.load(Ordering::Relaxed));
+                let answered = match patient {
+                    true => Ok(asked.next().await),
+                    false => tokio::time::timeout(PATIENCE, asked.next()).await,
+                };
+                let (at, no_master, answer) = match answered {
+                    Ok(Some(answered)) => answered,
+                    Ok(None) => break,
+                    Err(_) => {
+                        awaited = None;
+                        // A replica may have noticed by now that its master is gone.
+                        replicas.append(&mut refused);
+                        continue;
+                    }
+                };
+                awaited = awaited.filter(|&awaited| awaited != at);
+                if let Some(stale) = answer.as_ref().err().and_then(|s| route.refused(s)) {
+                    return Err(stale);
+                }
+                let broken = answer.as_ref().err().is_some_and(is_broken);
+                pods[at].broken.store(broken, Ordering::Relaxed);
+                match answer {
+                    Ok(answer) => {
+                        if !no_master {
+                            hint.store(at, Ordering::Relaxed);
+                        }
+                        return Ok(answer);
+                    }
+                    Err(status) => last = skipped(status, true)?,
+                }
+                if no_master {
+                    refused.push(at);
+                } else if last.code() == Code::FailedPrecondition {
+                    replicas.push(at);
+                }
+            }
+        }
+        Err(none_took_it(partition, &last))
+    }
+}
+
+fn unsettled() -> Status {
+    Status::unavailable("the slot table is being replaced and cannot be read; try again")
+}
+
+/// The pods of `partition` by `route`, and the position of the one that is probably the master.
+fn pods_of(route: &Route, partition: u32) -> Result<(&[Peer], &AtomicUsize), Status> {
+    let index = usize::try_from(partition).unwrap_or(usize::MAX);
+    let pods = route.layout().and_then(|l| l.peers.get(index));
+    let hint = route.layout().and_then(|l| l.hints.get(index));
+    pods.map(Vec::as_slice)
+        .zip(hint)
+        .ok_or_else(|| Status::invalid_argument(format!("there is no partition {partition}")))
+}
+
+/// The failure of a call at one pod, if the next one is to be asked; `Err` if it is the answer. With
+/// `idempotent` a call that may have been carried out is repeated too.
+fn skipped(status: Status, idempotent: bool) -> Result<Status, Status> {
+    // The call's time is up, at this pod or at that one: no other is asked.
+    if crate::commands::keys::code_of(&status) == Code::DeadlineExceeded {
+        return Err(Status::deadline_exceeded(status.message()));
+    }
+    // The pod had the call, as with any connection that breaks, which tonic calls UNKNOWN.
+    if !idempotent && timed_out(&status) {
+        return Err(Status::unknown(
+            "connection lost: the pod has gone silent, and may have carried out the call",
+        ));
+    }
+    match status.code() {
+        Code::Unavailable | Code::FailedPrecondition => Ok(status),
+        Code::Unknown | Code::Cancelled if idempotent => Ok(status),
+        _ => Err(status),
+    }
+}
+
+/// Whether `status` is from the connection to a pod and not from that pod.
+fn is_broken(status: &Status) -> bool {
+    std::error::Error::source(status).is_some()
+        || matches!(status.code(), Code::Unknown | Code::Cancelled)
+}
+
+/// Whether the pings of a connection were not answered ([`PING_TIMEOUT`]). Tonic gives such a call the
+/// code of one that never began.
+fn timed_out(status: &Status) -> bool {
+    let mut cause = std::error::Error::source(status);
+    while let Some(error) = cause {
+        // The type is private to hyper.
+        if error.to_string() == "keep-alive timed out" {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
+
+/// Whatever the last pod said, to the caller the partition is not available now.
+fn none_took_it(partition: u32, last: &Status) -> Status {
+    Status::unavailable(format!(
+        "no pod of partition {partition} took the call: {}",
+        last.message()
+    ))
 }
 
 #[cfg(test)]
@@ -781,5 +948,90 @@ mod tests {
                 .code(),
             Code::InvalidArgument
         );
+    }
+
+    /// The address of a pod that takes connections and says nothing.
+    async fn silent_pod() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((connection, _)) = listener.accept().await {
+                held.push(connection);
+            }
+        });
+        address
+    }
+
+    async fn forward(channel: Channel) -> Result<(), Status> {
+        let request = crate::pb::ForwardRequest::default();
+        let mut client = crate::pb::internal_client::InternalClient::new(channel);
+        client.forward(request).await.map(drop)
+    }
+
+    /// The pod that went silent may have carried it out.
+    #[tokio::test]
+    async fn a_write_to_a_pod_that_goes_silent_is_not_sent_to_another() {
+        let pods = vec![silent_pod().await, silent_pod().await];
+        let router = Router::new(RouterConfig::new(0, vec![pods])).unwrap();
+        let sent = AtomicUsize::new(0);
+        let start = Instant::now();
+        let lost = router
+            .call(&router.route(), 0, Target::Master, false, |channel| {
+                sent.fetch_add(1, Ordering::SeqCst);
+                forward(channel)
+            })
+            .await
+            .unwrap_err();
+        assert!(start.elapsed() < PING_AFTER + PING_TIMEOUT * 2);
+        assert_eq!(lost.code(), Code::Unknown, "{lost}");
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+    }
+
+    /// The pod `0` is silent, `1` is a replica that stands in once its turn has come.
+    #[tokio::test]
+    async fn a_read_waits_only_once_for_a_pod_that_is_silent() {
+        let pods = vec![silent_pod().await, "a:1".to_owned()];
+        let router = Router::new(RouterConfig::new(0, vec![pods])).unwrap();
+        let took = async || {
+            let (start, asked) = (Instant::now(), AtomicUsize::new(0));
+            let route = router.route();
+            let read = router.read(&route, 0, |channel, no_master| {
+                let first = asked.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    match (first, no_master) {
+                        (true, _) => forward(channel).await,
+                        (_, true) => Ok(()),
+                        (_, false) => Err(Status::failed_precondition("a replica")),
+                    }
+                }
+            });
+            read.await.unwrap();
+            start.elapsed()
+        };
+        // It may be a master that is slow, until the connection is given up.
+        assert!(took().await >= PING_AFTER);
+        assert!(took().await < PING_AFTER);
+    }
+
+    /// The others refuse at once, but the master only takes its time.
+    #[tokio::test]
+    async fn a_slow_master_answers_a_read_and_no_replica_stands_in() {
+        let pods = vec!["a:1".to_owned(), "b:1".to_owned()];
+        let router = Router::new(RouterConfig::new(0, vec![pods])).unwrap();
+        let (route, asked) = (router.route(), AtomicUsize::new(0));
+        let read = router.read(&route, 0, |_, no_master| {
+            let first = asked.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                assert!(!no_master, "a replica was asked to stand in");
+                if first {
+                    return Err(Status::failed_precondition("a replica"));
+                }
+                tokio::time::sleep(PATIENCE * 2).await;
+                Ok("the master")
+            }
+        });
+        assert_eq!(read.await.unwrap(), "the master");
+        assert_eq!(router.layout().hints[0].load(Ordering::Relaxed), 1);
     }
 }

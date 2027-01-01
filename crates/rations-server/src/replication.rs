@@ -29,7 +29,7 @@ use tonic::{Request, Response, Status};
 
 use crate::convert::status_from;
 use crate::pb;
-use crate::router::{Router, RouterError, MAX_INTERNAL_MESSAGE_BYTES};
+use crate::router::{Router, RouterError, MAX_INTERNAL_MESSAGE_BYTES, PING_AFTER, PING_TIMEOUT};
 use crate::slots::SlotSet;
 use crate::snapshots::SnapshotNote;
 use crate::{MemoryUsage, Node, Target};
@@ -49,10 +49,6 @@ pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(5);
 const CLOCK_EVERY: Duration = Duration::from_millis(100);
 /// How long the replica waits for a connection to be made.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// How often the replica asks a silent master whether it is still there, and how long it waits
-/// for the answer: a machine that is gone closes no connection, and a full sync waits for it.
-const KEEP_ALIVE: Duration = Duration::from_secs(10);
-const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// A replica reports how far it has applied at least this often, so the master can tell
 /// a silent replica from a caught-up one.
 const HEARTBEAT: Duration = Duration::from_millis(100);
@@ -836,8 +832,21 @@ pub async fn follow_master(node: Arc<Node>) {
             result = session(&node, &uri, &target, force_full, &mut progressed) => Some(result),
             _ = target_rx.changed() => None,
         };
-        // Not in sync until it has caught up again on a new connection.
-        node.synced.store(false, Ordering::Release);
+        // Not in sync until it has caught up again on a new connection. What the session was applying
+        // is done first: from then on the data stands still.
+        let worker = Arc::clone(&node);
+        let doubtful = matches!(&outcome, Some(Err(f)) if f.needs_full_sync || f.lasting);
+        let lost = tokio::task::spawn_blocking(move || {
+            let _guard = worker.apply_guard.lock();
+            if doubtful || worker.ahead_of_log.load(Ordering::Acquire) {
+                worker.unfit();
+            } else {
+                worker.lose_master();
+            }
+        });
+        if lost.await.is_err() {
+            node.unfit();
+        }
         let Some(result) = outcome else {
             // The lease moved: go to the new master without waiting.
             backoff = BACKOFF_START;
@@ -963,8 +972,8 @@ pub(crate) async fn connect(
 ) -> Result<pb::replication_client::ReplicationClient<Channel>, tonic::transport::Error> {
     let channel = tonic::transport::Endpoint::from_shared(uri.to_owned())?
         .connect_timeout(CONNECT_TIMEOUT)
-        .http2_keep_alive_interval(KEEP_ALIVE)
-        .keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
+        .http2_keep_alive_interval(PING_AFTER)
+        .keep_alive_timeout(PING_TIMEOUT)
         .connect()
         .await?;
     Ok(pb::replication_client::ReplicationClient::new(channel)
@@ -1031,7 +1040,14 @@ async fn session(
         }
         if let Some(router) = &node.router {
             let followed = router.follow(message.table_version).await;
-            followed.map_err(Failure::connection)?;
+            followed.map_err(|why| {
+                // Nor can it tell which keys its partition holds.
+                node.unfit();
+                Failure::connection(why)
+            })?;
+        }
+        if !node.is_synced() {
+            node.find_master();
         }
         let epoch = message.epoch;
         // A master of an older version logs a merge into a new record like one into a record that is
@@ -1085,7 +1101,7 @@ async fn session(
                     adopt_history(node, target.term, epoch);
                     if batch.entries.is_empty() {
                         forget_ended_alters(node);
-                        node.synced.store(true, Ordering::Release);
+                        node.join_master();
                     } else {
                         apply_entries(node, entries, !own_clock).await?;
                     }
@@ -1148,7 +1164,7 @@ async fn finish_full_sync(node: &Node, sync: Option<FullSync>) -> Result<(), Fai
     node.full_syncs.fetch_add(1, Ordering::Relaxed);
     // The master sends the "caught up" marker only when it first idles, which may be
     // before or after this snapshot; after a full sync the replica is current anyway.
-    node.synced.store(true, Ordering::Release);
+    node.join_master();
     Ok(())
 }
 
@@ -1175,7 +1191,7 @@ impl<'a> Replacing<'a> {
 
     fn clear(&self) {
         let node = self.node;
-        node.synced.store(false, Ordering::Release);
+        node.unfit();
         node.eligible.store(false, Ordering::Release);
         node.drop_data();
         node.ahead_of_log.store(false, Ordering::Release);
@@ -1313,7 +1329,7 @@ async fn apply_entries(
                 if let Err(e) = table.check_change(&worker.db, &entry.op, worker.partition) {
                     // It will never hold what this master holds, so it is no successor, and a
                     // snapshot written now must not claim the master's history.
-                    worker.synced.store(false, Ordering::Release);
+                    worker.unfit();
                     worker.eligible.store(false, Ordering::Release);
                     worker.forget_history();
                     return Err(Failure::moved_keys(e));
@@ -1371,7 +1387,7 @@ fn refused_entry(node: &Node, why: rations::Error) -> Failure {
     let failure = Failure::refused(why);
     if failure.lasting {
         // It stays behind for good, so it is no successor.
-        node.synced.store(false, Ordering::Release);
+        node.unfit();
         node.eligible.store(false, Ordering::Release);
     }
     failure

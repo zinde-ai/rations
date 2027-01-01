@@ -29,6 +29,7 @@ use std::sync::Arc;
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Code, Request, Status};
 
+use crate::orphan::NO_MASTER;
 use crate::router::{Layout, Router, FORWARDED};
 use crate::Node;
 
@@ -99,6 +100,16 @@ impl Route {
         let metadata = request.metadata_mut();
         metadata.insert(FORWARDED, MetadataValue::from_static("1"));
         metadata.insert(TABLE_VERSION, MetadataValue::from(self.version()));
+    }
+
+    /// [`mark`](Self::mark) for a read. `no_master`: no pod answered it as the master, so that a
+    /// replica may ([`Router::read`]).
+    pub(crate) fn mark_read<T>(&self, request: &mut Request<T>, no_master: bool) {
+        self.mark(request);
+        if no_master {
+            let metadata = request.metadata_mut();
+            metadata.insert(NO_MASTER, MetadataValue::from_static("1"));
+        }
     }
 
     /// The error for a call that needs a newer table than this, of `version` or above.

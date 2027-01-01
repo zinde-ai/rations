@@ -130,9 +130,44 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   repeatable (it gives the same score twice). Counting writes (`hash_increment`,
   `hash_set_if_absent`, index creation, cursor create and read, `suggest_add` with `incr`) are never
   retried once the request may have left.
-- **Decided (owner, 2026-12-23):** reads, searches and aggregations go to the master unless the
+- **Decided (owner, 2026-12-23):** while a master leads, reads, searches and aggregations go to it unless the
   caller allows a replica (`REPLICA_OK`). Adding replicas spreads search load only for callers that
   allow it; `docs/OPERATIONS.md` says so.
+- **Decided (owner, 2027-01-01):** while the master of a partition is away, a replica may answer all its reads,
+  with no change in the apps. Such an answer may miss the last writes. Reads go to the new master as soon as it
+  leads.
+- **Decided (picked by Claude, 2027-01-01):** a pod looks for the master first and asks a replica only when it
+  found none, and the replica must itself have lost its master. Asking the nearest pod would be faster for some
+  reads, but then an app could miss its own write while all is well.
+- **Decided (picked by Claude, 2027-01-01):** the pod that asks says in its request that it found no master, and
+  only then a replica answers a `MASTER` read. A replica alone cannot know whether another pod still reaches the
+  master. A pod of an older version ignores the remark and refuses, so an upgrade needs no order.
+- **Decided (picked by Claude, 2027-01-01):** that a replica lost its master is a state of its own, next to in
+  sync. Were it to count as in sync, it would change write acks and who may take over, and an acknowledged write
+  could be lost.
+- **Decided (picked by Claude, 2027-01-01):** a replica that lost its master stays ready. The client Service
+  lists only ready pods, so with all replicas of a partition unready a client could find no pod of it, in a
+  cluster of one partition none at all.
+- **Decided (picked by Claude, 2027-01-01):** a replica that is cut off from a master that lives stops to answer
+  after one lease duration, which it knows from the renewals it still sees. Otherwise its answers would grow
+  older without an end. Earlier it cannot tell this from a dead master, and a new term gives it that time again
+  to find the new master.
+- **Decided (picked by Claude, 2027-01-01):** if no replica may take over, the replicas go on answering reads
+  until a pod leads or they must replace their data. Old answers are of more use than none, and nobody can write
+  meanwhile.
+- **Decided (picked by Claude, 2027-01-01):** pods ping the connections to each other after 2 s of quiet and
+  wait 3 s for the answer. Without it a read waited for a pod whose node is gone until the client's deadline.
+  Shorter times would cut off a pod that is only busy. A pod lost that way holds up later reads for at most 0.5
+  s. A write to it fails and is not sent again, because it may have been applied.
+- **Decided (picked by Claude, 2027-01-01):** both clients keep their rule of up to four tries within one
+  deadline. The tests show that one retry is enough when a pod dies, and the others help when several pods
+  restart together. gRPC for Go does not try a call again once its answer has begun, so the Go client does that
+  itself, within the same four tries.
+- **Decided (picked by Claude, 2027-01-01):** a replica that answers for the master checks the slots like every
+  pod, and a read whose slots are in doubt fails with `UNAVAILABLE`. A missing answer can be tried again; a
+  search that finds a record twice or not at all looks right and is wrong.
+- **Decided (picked by Claude, 2027-01-01):** the test that kills a master under constant reads also measures
+  how long no master led. Without that it would pass if the failover were so quick that no read came in between.
 - **Decided (picked by Claude, 2026-12-25):** an error text is sent in at most 4,096 bytes, counted
   percent-encoded. It travels in a header, and a client refuses a reply whose headers are over its limit
   (16 KiB in the Rust client, 8 KiB by default in gRPC for Java), so a request with a very long name got

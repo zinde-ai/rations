@@ -17,6 +17,7 @@ use tonic::transport::Channel;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::call_limit::finish;
+use crate::commands::Access;
 use crate::convert::{self, status_from};
 use crate::pb;
 use crate::pb::admin_client::AdminClient;
@@ -39,15 +40,6 @@ fn forwarded<T>(request: &Request<T>) -> bool {
 enum Kind {
     Write,
     Read(bool),
-}
-
-impl Kind {
-    fn target(self) -> Target {
-        match self {
-            Kind::Read(true) => Target::Any,
-            _ => Target::Master,
-        }
-    }
 }
 
 /// The `Data` service of a node that may have a router.
@@ -89,7 +81,10 @@ impl RoutedData {
         if forwarded(&request) {
             router.catch_up(request.metadata()).await;
             router.check_keys([key])?;
+            // A write is not marked as such a read, and a replica refuses it.
+            let stand_in = self.node.stand_in(request.metadata())?;
             let reply = local(self.local.clone(), request).await?;
+            self.node.still_stands_in(stand_in).await?;
             if matches!(kind, Kind::Read(_)) {
                 router.recheck_keys(&[key]).await?;
             }
@@ -126,18 +121,23 @@ impl RoutedData {
                 *request.metadata_mut() = metadata.clone();
                 return answer(route, request).await;
             }
-            let idempotent = !matches!(kind, Kind::Write);
             let partition = route.partition_of(key);
+            let forward = |channel, no_master| {
+                let mut forward = Request::new(message.clone());
+                route.mark_read(&mut forward, no_master);
+                remote(
+                    DataClient::new(channel).max_decoding_message_size(MAX_INTERNAL_MESSAGE_BYTES),
+                    forward,
+                )
+            };
+            let (target, idempotent) = match kind {
+                Kind::Read(false) => return router.read(&route, partition, forward).await,
+                Kind::Read(true) => (Target::Any, true),
+                Kind::Write => (Target::Master, false),
+            };
+            let send = |channel| forward(channel, false);
             router
-                .call(&route, partition, kind.target(), idempotent, |channel| {
-                    let mut forward = Request::new(message.clone());
-                    route.mark(&mut forward);
-                    remote(
-                        DataClient::new(channel)
-                            .max_decoding_message_size(MAX_INTERNAL_MESSAGE_BYTES),
-                        forward,
-                    )
-                })
+                .call(&route, partition, target, idempotent, send)
                 .await
         })
         .await
@@ -300,24 +300,23 @@ impl RoutedData {
             query: Some(request.clone()),
             count_only,
         };
-        let target = if replica_ok {
-            Target::Any
-        } else {
-            Target::Master
+        let forward = |channel, no_master| {
+            let mut forward = Request::new(message.clone());
+            route.mark_read(&mut forward, no_master);
+            async move {
+                InternalClient::new(channel)
+                    .max_decoding_message_size(MAX_INTERNAL_MESSAGE_BYTES)
+                    .query_parts(forward)
+                    .await
+            }
         };
-        let reply = router
-            .call(route, partition, target, true, |channel| {
-                let mut forward = Request::new(message.clone());
-                route.mark(&mut forward);
-                async move {
-                    InternalClient::new(channel)
-                        .max_decoding_message_size(MAX_INTERNAL_MESSAGE_BYTES)
-                        .query_parts(forward)
-                        .await
-                }
-            })
-            .await?
-            .into_inner();
+        let reply = if replica_ok {
+            let any = |channel| forward(channel, false);
+            router.call(route, partition, Target::Any, true, any).await
+        } else {
+            router.read(route, partition, forward).await
+        };
+        let reply = reply?.into_inner();
         let parts = QueryParts::decode(&reply.parts).map_err(|e| status_from(&e))?;
         Ok((parts, reply.generations))
     }
@@ -908,7 +907,14 @@ impl pb::internal_server::Internal for InternalService {
                     router.check_version(version)?;
                 }
                 let _reading = self.node.reading().await?;
-                let reply = crate::commands::index::local(&self.node, args, version).await?;
+                let stand_in = match access {
+                    Access::Read => self.node.stand_in(&metadata)?,
+                    _ => None,
+                };
+                let replica_ok = stand_in.is_some();
+                let reply =
+                    crate::commands::index::local(&self.node, args, version, replica_ok).await?;
+                self.node.still_stands_in(stand_in).await?;
                 if let Some(router) = router.filter(|_| !access.writes()) {
                     router.recheck_version(version).await?;
                 }
@@ -934,8 +940,14 @@ impl pb::internal_server::Internal for InternalService {
         } else {
             args.clone()
         };
-        let reply = crate::commands::keys::local(&self.node, args, access).await?;
+        let stand_in = match access {
+            Access::Read => self.node.stand_in(&metadata)?,
+            _ => None,
+        };
+        let replica_ok = stand_in.is_some();
+        let reply = crate::commands::keys::local(&self.node, args, access, replica_ok).await?;
         drop(reading);
+        self.node.still_stands_in(stand_in).await?;
         if let Some(router) = part {
             router.recheck_version(version).await?;
         } else if let Some(router) = router.filter(|_| !access.writes()) {
@@ -961,8 +973,9 @@ impl pb::internal_server::Internal for InternalService {
             router.check_version(version)?;
         }
         let inner = request.query.unwrap_or_default();
-        self.node
-            .check_read(convert::read_preference(inner.read_preference)?)?;
+        let stand_in = self.node.stand_in(&metadata)?;
+        let replica_ok = convert::read_preference(inner.read_preference)? || stand_in.is_some();
+        self.node.check_read(replica_ok)?;
         let query = part_query(&inner, request.count_only)?;
         let node = Arc::clone(&self.node);
         let collection = inner.collection;
@@ -975,6 +988,7 @@ impl pb::internal_server::Internal for InternalService {
             parts.map_err(|e| status_from(&e))
         })
         .await?;
+        self.node.still_stands_in(stand_in).await?;
         if let Some(router) = router {
             router.recheck_version(version).await?;
         }

@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
+use std::time::Instant;
 
 use parking_lot::RwLockWriteGuard;
 use rations::collection::{Collection, MemoryEstimate};
@@ -38,11 +39,14 @@ use crate::Node;
 
 /// What [`cached`] and [`held`] keep: the definitions and the indexes with their collections,
 /// valid for one generation and term of the node (a promotion changes both, and the new master
-/// may hold definitions its predecessor never read).
+/// may hold definitions its predecessor never read), and on a replica that answers in place of its
+/// master for as long as no master changes its data.
 #[derive(Clone, Debug)]
 pub(crate) struct Cached {
     generation: u64,
     term: u64,
+    /// [`Node::orphaned_at`].
+    orphaned_at: Option<Instant>,
     /// Every definition in name order, also one whose collection is missing.
     definitions: Arc<Vec<IndexDef>>,
     indexes: Arc<Vec<(IndexDef, Collection)>>,
@@ -62,15 +66,19 @@ pub(crate) fn held(node: &Node) -> Result<Arc<Vec<IndexDef>>, Reply> {
     current(node).map(|cached| cached.definitions)
 }
 
-/// What is kept, read first if it is not fresh. Only a master that is not restoring may ask: a
-/// replica applies changes of the definitions and full syncs without forgetting what is kept here,
-/// and the term it is promoted in, or the generation after a restore, makes it read them again.
+/// What is kept, read first if it is not fresh. Only a master that is not restoring may ask, or a
+/// replica that answers in place of its master: a replica applies changes of the definitions and full
+/// syncs without forgetting what is kept here, and the term it is promoted in, the generation after a
+/// restore, or the next time without a master makes it read them again.
 fn current(node: &Node) -> Result<Cached, Reply> {
     let (generation, term) = {
         let cluster = node.cluster.read();
         (cluster.generation, cluster.term)
     };
-    let fresh = |cached: &Cached| cached.generation == generation && cached.term == term;
+    let orphaned_at = node.orphaned_at();
+    let fresh = |cached: &Cached| {
+        (cached.generation, cached.term, cached.orphaned_at) == (generation, term, orphaned_at)
+    };
     // A hit takes a shared lock only.
     if let Some(cached) = node.index_cache.read().as_ref().filter(|c| fresh(c)) {
         return Ok(cached.clone());
@@ -89,6 +97,7 @@ fn current(node: &Node) -> Result<Cached, Reply> {
     let read = Cached {
         generation,
         term,
+        orphaned_at,
         definitions: Arc::new(definitions),
         indexes: Arc::new(indexes),
     };
@@ -256,12 +265,12 @@ pub(crate) fn alias_target(node: &Node, name: &str) -> Option<String> {
 
 /// The index the alias `name` stands for, if it is one: as this partition has it, or, if it holds
 /// no slot and so has no aliases, as the first partition that holds one does.
-pub(crate) async fn alias_of(node: &Arc<Node>, name: &str) -> Option<String> {
+pub(crate) async fn alias_of(node: &Arc<Node>, name: &str, asks: Asks) -> Option<String> {
     if node.partition_to_ask(&node.route()).is_none() {
         return alias_target(node, name);
     }
     let args = [b"FT._ALIAS".to_vec(), name.as_bytes().to_vec()];
-    match first_partition(node, &args).await {
+    match first_partition(node, &args, asks).await {
         Reply::Bulk(index) => String::from_utf8(index).ok(),
         // No alias; or the partition cannot be reached, which reading the definition reports.
         _ => None,
@@ -270,7 +279,7 @@ pub(crate) async fn alias_of(node: &Arc<Node>, name: &str) -> Option<String> {
 
 /// The name of the index that `name`, its name or an alias, stands for.
 pub(crate) async fn name_of(node: &Arc<Node>, name: &str) -> String {
-    let index = alias_of(node, name).await;
+    let index = alias_of(node, name, Asks::Read).await;
     index.unwrap_or_else(|| name.to_owned())
 }
 
@@ -351,6 +360,16 @@ pub(crate) fn store_hash(
 
 // ------------------------------------------------------------------ routing to partitions
 
+/// What a partition is asked for, which says who may answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Asks {
+    /// A read of a client: the master, or if there is none a replica that had caught up
+    /// ([`Router::read`](crate::Router)).
+    Read,
+    /// An index change, or a question before it: only the master.
+    Change,
+}
+
 /// Runs `args` (an `FT.*` command with a local meaning) on the master of `partition`: here if
 /// this node owns it, else through the internal call.
 async fn on_partition(
@@ -358,13 +377,14 @@ async fn on_partition(
     route: &Route,
     partition: u32,
     args: Vec<Vec<u8>>,
+    asks: Asks,
 ) -> Reply {
     let Some(access) = access_of(&args) else {
         return unknown_command();
     };
     let writes = access.writes();
     let Some(router) = node.router.as_ref() else {
-        return local(node, args, None)
+        return local(node, args, None, false)
             .await
             .unwrap_or_else(|status| keys::status_reply(&status, writes));
     };
@@ -378,7 +398,7 @@ async fn on_partition(
         let reply = async {
             let _reading = node.reading().await.map_err(table)?;
             router.check_route(route).map_err(table)?;
-            let reply = local(node, args, Some(route.version())).await;
+            let reply = local(node, args, Some(route.version()), false).await;
             let reply = reply.map_err(|status| match route.refused(&status) {
                 Some(stale) => table(stale),
                 None => table(status),
@@ -392,18 +412,25 @@ async fn on_partition(
         return reply.await.unwrap_or_else(|error: Reply| error);
     }
     let message = crate::pb::ForwardRequest { args };
-    let reply = router
-        .call(route, partition, Target::Master, !writes, |channel| {
-            let mut forward = Request::new(message.clone());
-            route.mark(&mut forward);
-            async move {
-                crate::pb::internal_client::InternalClient::new(channel)
-                    .max_decoding_message_size(crate::router::MAX_INTERNAL_MESSAGE_BYTES)
-                    .forward(forward)
-                    .await
-            }
-        })
-        .await;
+    let forward = |channel, no_master| {
+        let mut forward = Request::new(message.clone());
+        route.mark_read(&mut forward, no_master);
+        async move {
+            crate::pb::internal_client::InternalClient::new(channel)
+                .max_decoding_message_size(crate::router::MAX_INTERNAL_MESSAGE_BYTES)
+                .forward(forward)
+                .await
+        }
+    };
+    let reply = match asks {
+        Asks::Read => router.read(route, partition, forward).await,
+        Asks::Change => {
+            let ask = |channel| forward(channel, false);
+            router
+                .call(route, partition, Target::Master, !writes, ask)
+                .await
+        }
+    };
     match reply {
         Ok(reply) => keys::from_proto(reply.into_inner()),
         Err(status) => keys::status_reply(&status, writes),
@@ -418,7 +445,7 @@ fn unknown_command() -> Reply {
 /// asked before the collection is created on every partition, so that none has it if one refuses.
 pub(crate) async fn check_room_for_collection(node: &Arc<Node>, name: &str) -> Result<(), Status> {
     let command = [b"FT._ROOM".to_vec(), name.as_bytes().to_vec()];
-    for reply in all_partitions(node, &command).await {
+    for reply in all_partitions(node, &command, Asks::Change).await {
         if let Reply::Error(text) = reply {
             let status = crate::typed::status_of(&text);
             // Any other failure is for the change itself to report.
@@ -433,46 +460,53 @@ pub(crate) async fn check_room_for_collection(node: &Arc<Node>, name: &str) -> R
 /// Runs `args` on the master of each partition that holds keys: the replies in the order of the
 /// partitions, all by one slot table. A write that some partition refused for an old table is sent
 /// again only where it was not done.
-async fn all_partitions(node: &Arc<Node>, args: &[Vec<u8>]) -> Vec<Reply> {
+async fn all_partitions(node: &Arc<Node>, args: &[Vec<u8>], asks: Asks) -> Vec<Reply> {
     if access_of(args).is_some_and(Access::writes) {
         return every_partition(node, |route, partition| async move {
-            on_partition(node, &route, partition, args.to_vec()).await
+            on_partition(node, &route, partition, args.to_vec(), asks).await
         })
         .await;
     }
     one_table(node, |route| async move {
-        partitions_of(node, &route, args).await
+        partitions_of(node, &route, args, asks).await
     })
     .await
 }
 
 /// Runs `args` on the master of each partition that holds keys by `route`: the replies in the order
 /// of [`Route::holders`]. The caller tries again if `route` was refused.
-pub(crate) async fn partitions_of(node: &Arc<Node>, route: &Route, args: &[Vec<u8>]) -> Vec<Reply> {
+pub(crate) async fn partitions_of(
+    node: &Arc<Node>,
+    route: &Route,
+    args: &[Vec<u8>],
+    asks: Asks,
+) -> Vec<Reply> {
     let calls = route
         .holders()
         .iter()
-        .map(|&p| on_partition(node, route, p, args.to_vec()));
+        .map(|&p| on_partition(node, route, p, args.to_vec(), asks));
     futures::future::join_all(calls).await
 }
 
 /// Runs the read `args` on the master of the first partition that holds keys: every partition has
 /// the same definitions and aliases.
-async fn first_partition(node: &Arc<Node>, args: &[Vec<u8>]) -> Reply {
+async fn first_partition(node: &Arc<Node>, args: &[Vec<u8>], asks: Asks) -> Reply {
     one_table(node, |route| async move {
         let first = route.holders().first().copied().unwrap_or_default();
-        on_partition(node, &route, first, args.to_vec()).await
+        on_partition(node, &route, first, args.to_vec(), asks).await
     })
     .await
 }
 
 /// Runs an `FT.*` command with its local meaning on this node's database: writes go through
 /// the node's acks like every other write. `version` is that of the slot table the call goes by,
-/// if known: a write is refused if this node has another one by the time it is applied.
+/// if known: a write is refused if this node has another one by the time it is applied. Reads are for
+/// a master, or for a replica that answers in its place (`replica_ok`, [`Node::stand_in`]).
 pub(crate) async fn local(
     node: &Arc<Node>,
     args: Vec<Vec<u8>>,
     version: Option<u64>,
+    replica_ok: bool,
 ) -> Result<Reply, Status> {
     use crate::acks::AckLevel;
     let Some(access) = access_of(&args) else {
@@ -486,7 +520,7 @@ pub(crate) async fn local(
         return Ok(super::cursor::internal(node, &args));
     }
     if !access.writes() {
-        node.check_read(false)?;
+        node.check_read(replica_ok)?;
         access.check_room(node)?;
         let db = Arc::clone(node);
         // These two take no index lock, so they answer during an index change.
@@ -497,7 +531,7 @@ pub(crate) async fn local(
         if unlocked {
             return crate::service::blocking(read).await;
         }
-        let ask_again = |node: &Node| node.check_read(false);
+        let ask_again = move |node: &Node| node.check_read(replica_ok);
         return crate::service::blocking_indexed(node, ask_again, read).await;
     }
     let _writing = node.check_writable()?;
@@ -674,7 +708,7 @@ pub(crate) async fn run(node: &Arc<Node>, args: &[Vec<u8>]) -> Option<Reply> {
     let named;
     let args = if matches!(name.as_str(), "ft.info" | "ft.tagvals") {
         match args.get(1).and_then(|n| std::str::from_utf8(n).ok()) {
-            Some(first) => match alias_of(node, first).await {
+            Some(first) => match alias_of(node, first, Asks::Read).await {
                 Some(index) => {
                     let mut rewritten = args.to_vec();
                     rewritten[1] = index.into_bytes();
@@ -766,12 +800,12 @@ async fn create_by(node: &Arc<Node>, route: &Route, args: &[Vec<u8>]) -> Result<
     let mut check = args.to_vec();
     check[0] = b"FT._CHECK".to_vec();
     // Everything is checked on every partition before anything is applied.
-    for reply in partitions_of(node, route, &check).await {
+    for reply in partitions_of(node, route, &check, Asks::Change).await {
         if let Reply::Error(_) = reply {
             return Ok(reply);
         }
     }
-    let replies = partitions_of(node, route, args).await;
+    let replies = partitions_of(node, route, args, Asks::Change).await;
     if let Some(error) = replies.iter().find(|r| matches!(r, Reply::Error(_))) {
         // Undo the partitions that did apply it, so a retry is not blocked by a leftover.
         let made = route.holders().iter().zip(&replies);
@@ -801,7 +835,7 @@ async fn undo_create(
     loop {
         let mut left = Vec::new();
         for partition in partitions {
-            let reply = on_partition(node, &route, partition, undo.to_vec()).await;
+            let reply = on_partition(node, &route, partition, undo.to_vec(), Asks::Change).await;
             if matches!(reply, Reply::Error(_)) && reply != missing {
                 left.push(partition);
             }
@@ -824,12 +858,12 @@ async fn alias_command(node: &Arc<Node>, op: &str, args: &[Vec<u8>]) -> Reply {
     // Checked on every partition before anything is applied, as `FT.CREATE` is.
     let mut check = vec![b"FT._ALIASCHECK".to_vec(), op.as_bytes().to_vec()];
     check.extend_from_slice(&args[1..]);
-    for reply in all_partitions(node, &check).await {
+    for reply in all_partitions(node, &check, Asks::Change).await {
         if let Reply::Error(_) = reply {
             return reply;
         }
     }
-    match all_partitions(node, args)
+    match all_partitions(node, args, Asks::Change)
         .await
         .into_iter()
         .find(|r| matches!(r, Reply::Error(_)))
@@ -845,7 +879,7 @@ async fn alter(node: &Arc<Node>, args: &[Vec<u8>]) -> Reply {
         Err(error) => return error.into(),
     };
     if let Some(name) = args.get(1).and_then(|n| std::str::from_utf8(n).ok()) {
-        if alias_of(node, name).await.is_some() {
+        if alias_of(node, name, Asks::Change).await.is_some() {
             return not_supported("altering an index by an alias");
         }
     }
@@ -872,7 +906,7 @@ async fn alter(node: &Arc<Node>, args: &[Vec<u8>]) -> Reply {
                 if done {
                     return None;
                 }
-                Some(on_partition(node, route, p, check.to_vec()).await)
+                Some(on_partition(node, route, p, check.to_vec(), Asks::Change).await)
             }
         });
         futures::future::join_all(calls).await
@@ -893,7 +927,7 @@ async fn alter(node: &Arc<Node>, args: &[Vec<u8>]) -> Reply {
         // The check has passed, so a partition with the fields is one that has made the change.
         match definition_on(node, &route, partition, name).await {
             Ok(Some(def)) if has_all(&def, added) => Reply::Simple("OK"),
-            Ok(_) => on_partition(node, &route, partition, args.to_vec()).await,
+            Ok(_) => on_partition(node, &route, partition, args.to_vec(), Asks::Change).await,
             Err(error) => error,
         }
     })
@@ -902,7 +936,7 @@ async fn alter(node: &Arc<Node>, args: &[Vec<u8>]) -> Reply {
 }
 
 /// The definition of index `name` on the partition; `None` if it has no such index. `Err` is why
-/// it cannot be read.
+/// it cannot be read. For an alter, so only the master tells.
 async fn definition_on(
     node: &Arc<Node>,
     route: &Route,
@@ -911,7 +945,7 @@ async fn definition_on(
 ) -> Result<Option<IndexDef>, Reply> {
     // Pods of the previous version know `FT._DEF` too.
     let read = vec![b"FT._DEF".to_vec(), name.as_bytes().to_vec()];
-    match on_partition(node, route, partition, read).await {
+    match on_partition(node, route, partition, read, Asks::Change).await {
         Reply::Bulk(blob) => decode_stored(name, &blob)
             .map(Some)
             .map_err(|e| Reply::err(e.to_string())),
@@ -980,12 +1014,12 @@ fn synonym_args(args: &[Vec<u8>]) -> Result<(String, Vec<String>), Reply> {
 async fn set_synonyms(node: &Arc<Node>, args: &[Vec<u8>]) -> Reply {
     let mut check = args.to_vec();
     check[0] = b"FT._SYNCHECK".to_vec();
-    for reply in all_partitions(node, &check).await {
+    for reply in all_partitions(node, &check, Asks::Change).await {
         if let Reply::Error(_) = reply {
             return reply;
         }
     }
-    first_error(all_partitions(node, args).await)
+    first_error(all_partitions(node, args, Asks::Change).await)
 }
 
 /// `FT.SYNDEL index group`: there must be the group on some partition; one that lacks it, after
@@ -994,7 +1028,7 @@ async fn delete_synonyms(node: &Arc<Node>, args: &[Vec<u8>]) -> Reply {
     let mut has = args.to_vec();
     has[0] = b"FT._SYNHAS".to_vec();
     let mut found = false;
-    for reply in all_partitions(node, &has).await {
+    for reply in all_partitions(node, &has, Asks::Change).await {
         match reply {
             Reply::Error(_) => return reply,
             reply => found |= reply == Reply::Integer(1),
@@ -1005,7 +1039,7 @@ async fn delete_synonyms(node: &Arc<Node>, args: &[Vec<u8>]) -> Reply {
         let missing = format!("no synonym group `{group}`");
         return Reply::refused(rations::Error::InvalidArgument(missing));
     }
-    first_error(all_partitions(node, args).await)
+    first_error(all_partitions(node, args, Asks::Change).await)
 }
 
 /// The first error of the partitions' replies to a change, or `OK`.
@@ -1023,7 +1057,7 @@ fn list_names(node: &Node) -> Result<Vec<String>, Reply> {
 /// The names of the indexes, as the master of the first partition has them: every partition has the
 /// same definitions, and a master's copy is current where a lagging replica's may not be.
 async fn index_names(node: &Arc<Node>) -> Result<Vec<String>, Reply> {
-    names_in(first_partition(node, &[b"FT._LIST".to_vec()]).await)
+    names_in(first_partition(node, &[b"FT._LIST".to_vec()], Asks::Read).await)
 }
 
 /// The names in a reply to `FT._LIST`.
@@ -1050,21 +1084,21 @@ async fn drop_index(node: &Arc<Node>, args: &[Vec<u8>]) -> Reply {
     // Every partition is asked before anything is dropped: one may hold an index that the others
     // lack, left by a change that failed half way, and one that cannot be reached stops the drop.
     let mut found = false;
-    for reply in all_partitions(node, &[b"FT._LIST".to_vec()]).await {
+    for reply in all_partitions(node, &[b"FT._LIST".to_vec()], Asks::Change).await {
         match names_in(reply) {
             Ok(names) => found |= names.contains(&name),
             Err(error) => return error,
         }
     }
     if !found {
-        return match alias_of(node, &name).await {
+        return match alias_of(node, &name, Asks::Change).await {
             Some(_) => not_supported("dropping an index by an alias"),
             None => no_such_index(&name),
         };
     }
     // A partition without the index has nothing to drop, which is the state the client asked for.
     let missing = no_such_index(&name);
-    for reply in all_partitions(node, args).await {
+    for reply in all_partitions(node, args, Asks::Change).await {
         if matches!(reply, Reply::Error(_)) && reply != missing {
             return reply;
         }
@@ -1105,7 +1139,8 @@ fn read_here(node: &Node, name: &str, blob: &[u8]) -> Result<IndexDef, Reply> {
 
 /// The definition of index `name`, as the master of the first partition has it.
 pub(crate) async fn fetch_def(node: &Arc<Node>, name: &str) -> Result<IndexDef, Reply> {
-    match first_partition(node, &[b"FT._DEF".to_vec(), name.as_bytes().to_vec()]).await {
+    let read = [b"FT._DEF".to_vec(), name.as_bytes().to_vec()];
+    match first_partition(node, &read, Asks::Read).await {
         Reply::Bulk(blob) => read_here(node, name, &blob),
         other => {
             if other == no_such_index(name) {
@@ -1119,7 +1154,7 @@ pub(crate) async fn fetch_def(node: &Arc<Node>, name: &str) -> Result<IndexDef, 
 /// The definition of every index, as the master of the first partition has them.
 pub(crate) async fn fetch_defs(node: &Arc<Node>) -> Result<Vec<IndexDef>, Reply> {
     let unexpected = || Reply::err("unexpected reply while reading the definitions of the indexes");
-    let items = match first_partition(node, &[b"FT._DEFS".to_vec()]).await {
+    let items = match first_partition(node, &[b"FT._DEFS".to_vec()], Asks::Read).await {
         Reply::Array(items) => items,
         Reply::Error(text) => return Err(Reply::Error(text)),
         _ => return Err(unexpected()),
@@ -1159,8 +1194,11 @@ pub(crate) async fn describe(
     let mut docs = 0;
     let count = [b"FT._COUNT".to_vec(), name.as_bytes().to_vec()];
     let size = [b"FT._SIZE".to_vec(), name.into_bytes()];
-    let (counts, sizes) =
-        futures::future::join(all_partitions(node, &count), all_partitions(node, &size)).await;
+    let (counts, sizes) = futures::future::join(
+        all_partitions(node, &count, Asks::Read),
+        all_partitions(node, &size, Asks::Read),
+    )
+    .await;
     for reply in counts {
         match reply {
             Reply::Integer(n) => docs += n,
@@ -1206,7 +1244,7 @@ async fn tagvals(node: &Arc<Node>, args: &[Vec<u8>]) -> Reply {
             args[1].clone(),
             attribute.identifier.as_bytes().to_vec(),
         ];
-        for reply in all_partitions(node, &command).await {
+        for reply in all_partitions(node, &command, Asks::Read).await {
             match reply {
                 Reply::Array(items) => {
                     tags.extend(items.into_iter().filter_map(|item| match item {
