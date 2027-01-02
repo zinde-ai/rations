@@ -1457,7 +1457,7 @@ helm upgrade rations deploy/helm/rations --namespace rations --reuse-values \
 
 - **With a collector**: its `otlp` receiver with the `http` protocol, by default on port 4318 at `/v1/metrics`.
 - **With Prometheus** 3: start it with `--web.enable-otlp-receiver`; the URL is
-  `http://<prometheus>:9090/api/v1/otlp/v1/metrics`. Pods that only send are no scrape targets, so there is no `up` for them.
+  `http://<prometheus>:9090/api/v1/otlp/v1/metrics`. Pods that only send are not scrape targets, so there is no `up` for them.
 - **The pods restart once**, one at a time per partition, when the endpoint is set, changed or removed.
 - **A NetworkPolicy** that limits what the pods may reach must let them out to the receiver.
 - **A token or another header** goes into the variable `OTEL_EXPORTER_OTLP_HEADERS` (`name=value`, separated by commas),
