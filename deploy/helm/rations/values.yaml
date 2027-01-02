@@ -119,13 +119,18 @@ server:
   expiryTickMs: 100
   forwardRetryMs: 300
 
-# OpenTelemetry metrics, sent by OTLP over HTTP. See "Metrics" in docs/OPERATIONS.md.
+# Metrics, sent by OTLP over HTTP, offered to a Prometheus that scrapes the pods, or both. See "Metrics" in
+# docs/OPERATIONS.md.
 metrics:
   # The full URL, such as http://otel-collector:4318/v1/metrics. Empty: nothing is sent. Setting or
   # changing it restarts the pods once. A token goes into OTEL_EXPORTER_OTLP_HEADERS, with extraEnv.
   otlpEndpoint: ""
   # Seconds between two sends.
   intervalSecs: 15
+  # The port on which every pod answers GET /metrics, such as 9464; not that of `port`. 0: none. It has no
+  # login, and no Service names it. Setting or changing it restarts the pods once. With
+  # networkPolicy.enabled name the Prometheus in networkPolicy.allowMetricsFrom.
+  scrapePort: 0
 
 # The cluster grows by itself: a controller pod adds a partition when one is nearly full, and a split then
 # gives it half of the keys of the fullest one. See "Let the cluster grow by itself" in docs/OPERATIONS.md.
@@ -188,7 +193,7 @@ podDisruptionBudget:
 
 # A NetworkPolicy for the incoming calls of the data pods. It needs a network plugin that enforces such policies.
 networkPolicy:
-  # Only the pods of this release may connect then, and the clients in `allowFrom`.
+  # Only the pods of this release may connect then, and the peers in the two lists below.
   enabled: false
   # The clients: a list of Kubernetes NetworkPolicyPeer, such as
   #   - podSelector: {matchLabels: {app: shop}}
@@ -197,6 +202,10 @@ networkPolicy:
   # The range of an ipBlock is for addresses outside the cluster. It must not cover those of the pods, because that
   # could let every pod connect.
   allowFrom: []
+  # Who may connect to the port of metrics.scrapePort, and to no other: a list like the one above, such as
+  #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+  #     podSelector: {matchLabels: {app.kubernetes.io/name: prometheus}}
+  allowMetricsFrom: []
 
 terminationGracePeriodSeconds: 30
 

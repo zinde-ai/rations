@@ -40,6 +40,9 @@ opentelemetry = { version = "0.33", default-features = false, features = ["metri
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["metrics"] }
 # Its client may use TLS because `object_store` turns that on for `reqwest`.
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["metrics", "http-proto", "reqwest-blocking-client"] }
+# The port that Prometheus scrapes (`src/scrape.rs`). `tonic` brings both.
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 
 # The frames of a reply's body: the status of a call is in the last one (`src/call_times.rs`).
 http-body = "1"

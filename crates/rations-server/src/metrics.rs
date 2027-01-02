@@ -2,8 +2,10 @@
 //! long the calls of clients take.
 //!
 //! [`Metrics::start`] registers the instruments of a [`Node`] and hands what they read to an
-//! exporter. The `rations-server` binary gives it an [`OtlpExporter`]; tests give one that keeps
-//! the numbers. [`instruments`] lists all of them, as `docs/OPERATIONS.md` does.
+//! exporter. The `rations-server` binary gives it an [`OtlpExporter`], and [`scrape`](crate::scrape) one
+//! that writes them as text; tests give one that keeps the numbers. Each exporter has instruments of
+//! its own, all from the same lists: OpenTelemetry would otherwise let the reading for one leave numbers
+//! behind for the other, which it then sends although they are gone. [`instruments`] lists all of them, as `docs/OPERATIONS.md` does.
 //!
 //! All but the histogram of the calls are read once per export, from one look at the node, so they
 //! cost a call nothing.
@@ -330,7 +332,7 @@ impl Readings {
 }
 
 /// Registers the instruments of `node`, whoever reads them. [`crate::serve`] asks once at its start
-/// whether the node has the histogram of the calls.
+/// which histograms of the calls the node has.
 fn register(meter: &Meter, node: &Arc<Node>) {
     let readings = Arc::new(Readings {
         node: Arc::downgrade(node),
@@ -379,8 +381,7 @@ fn register(meter: &Meter, node: &Arc<Node>) {
         .with_description(description)
         .with_boundaries(CALL_BUCKETS.to_vec())
         .build();
-    // Set already: the node has metrics, and the first ones keep the calls.
-    let _ = node.call_times.set(calls);
+    node.call_times.lock().push(calls);
 }
 
 /// An instrument of a node, for the test that compares them with the guide.
@@ -480,7 +481,7 @@ fn resource(node: &str) -> Resource {
     .build()
 }
 
-/// Why metrics cannot be sent.
+/// Why metrics cannot be sent or offered.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MetricsError(pub String);
 

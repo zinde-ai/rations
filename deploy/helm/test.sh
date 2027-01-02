@@ -5,12 +5,13 @@
 # alpine/helm image runs helm). Usage: deploy/helm/test.sh
 #
 # The last steps need a cluster: they raise `partitions` from 2 to 3 and from 2 to 4 while records are
-# read, let a cluster grow by itself, upgrade it, and uninstall it, in namespaces of their own that they delete. They
-# are skipped unless both of these are set, and need helm, kubectl and cargo:
+# read, let a cluster grow by itself, upgrade it, and uninstall it, and let a Prometheus scrape it, in namespaces of
+# their own that they delete. They are skipped unless both of these are set, and need helm, kubectl and cargo:
 #   KUBE_CONTEXT  the kubectl context of the cluster
 #   IMAGE         repository:tag of a server image that the cluster has or can pull; with kind:
 #                 docker build -t rations-server:test . && kind load docker-image rations-server:test
 #   RECORDS       how many records to store (default 20000, about 500 bytes each)
+#   PROMETHEUS_IMAGE_TAG  tag of prom/prometheus, which the cluster has or can pull (default v3.5.0)
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -155,6 +156,14 @@ render rel "$chart" "${metrics[@]}" \
   --set 'extraEnv[0].name=OTEL_SERVICE_NAME' --set 'extraEnv[0].value=mine' \
   --set 'extraEnv[1].name=OTEL_RESOURCE_ATTRIBUTES' --set 'extraEnv[1].value=team=a' | check metrics mine team=a
 
+echo "== metrics: a scrape port for the pods of every partition, in no Service; none without one"
+render rel "$chart" --set partitions=2 --set autoGrow.enabled=true --set autoGrow.maxPartitions=4 \
+  --set metrics.scrapePort=9464 | check scrape 9464
+render rel "$chart" >"$before"
+for unset in 0 null ''; do
+  render rel "$chart" --set "metrics.scrapePort=$unset" | check same_sets "$before"
+done
+
 echo "== defaults (1 partition, 3 replicas, no bucket)"
 render rel "$chart" --namespace ns | check defaults
 
@@ -228,7 +237,7 @@ check same_sets "$before" <<<"$with_policy"
 
 echo "== the tests of both with more kinds of values, and of the notes"
 tests=()
-for name in disruption network_policy no_restart; do
+for name in disruption network_policy no_restart scrape_port metrics_policy; do
   python3 -B "$here/${name}_test.py" &
   tests+=($!)
 done
@@ -243,7 +252,7 @@ clusterDomain: cluster.example
 autoGrow: {enabled: true, maxPartitions: 12}
 persistence: {enabled: true, size: 10737418240, storageClass: fast, snapshotIntervalSecs: 1000000}
 s3: {bucket: b, prefix: "<a>&\"b\"", existingSecret: s, segmentBytes: 8388608000}
-metrics: {otlpEndpoint: "http://o:4318/v1/metrics?a=b&c=d"}
+metrics: {otlpEndpoint: "http://o:4318/v1/metrics?a=b&c=d", scrapePort: 9464}
 server: {logBufferBytes: 1099511627776}
 podLabels: {a.b/c: "on", d: "08", e: "1e3"}
 podAnnotations: {text: "l1\nl2 # \u2603 {{ x }}: 'q' \\n", empty: "", number: "1.10", date: "2024-01-01"}
@@ -280,6 +289,9 @@ for name in maxCalls maxCursorBytes maxReplyBytes; do
   for number in 1.5 -1 256Mi off; do
     refused "server.$name=$number" "server.$name must be a whole number" --set "server.$name=$number"
   done
+done
+for port in 65536 1.5 -1 off 50051; do
+  refused "metrics.scrapePort=$port" "metrics.scrapePort must" --set metrics.scrapePort="$port"
 done
 # The server keeps it in 32 bits.
 render rel "$chart" --set server.maxCalls=4294967295 | grep -A1 RATIONS_MAX_CALLS | grep 'value: "4294967295"' >/dev/null
@@ -430,6 +442,65 @@ for policy in IfNotPresent Never; do
     --set autoGrow.enabled=true --set autoGrow.maxPartitions=2 | k apply -f - >/dev/null ||
     fail "kubectl apply with pullPolicy $policy"
 done
+drop
+
+echo "== Prometheus scrapes the pods and the alerts run on it"
+namespace="rations-scrape-$$"
+prometheus_check() { python3 -B "$here/prometheus_check.py" "$@"; }
+# A guard at 64 MiB, and a warning from 20% of it on.
+helm upgrade --install split "$chart" --kube-context "$KUBE_CONTEXT" -n "$namespace" --create-namespace \
+  --wait --timeout=3m --set partitions=2 --set replicas=2 --set metrics.scrapePort=9464 \
+  --set server.memoryWarnPercent=20 --set resources.limits.memory=256Mi \
+  --set image.repository="${IMAGE%:*}" --set image.tag="${IMAGE##*:}" \
+  --set resources.requests.cpu=10m --set resources.requests.memory=32Mi >/dev/null || fail "helm with a scrape port"
+prometheus_check config "$namespace" >"$tmp.prometheus.yml" || fail "the guide has no scrape config for the pods"
+k create configmap prometheus --from-file=prometheus.yml="$tmp.prometheus.yml" \
+  --from-file="$here/../alerts/rations.yaml" >/dev/null
+k apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: prometheus}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: prometheus}
+rules: [{apiGroups: [""], resources: [pods], verbs: [get, list, watch]}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: prometheus}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: prometheus}
+subjects: [{kind: ServiceAccount, name: prometheus, namespace: $namespace}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: prometheus}
+spec:
+  serviceAccountName: prometheus
+  containers:
+    - name: prometheus
+      image: prom/prometheus:${PROMETHEUS_IMAGE_TAG:-v3.5.0}
+      args: [--config.file=/etc/prometheus/prometheus.yml]
+      readinessProbe: {httpGet: {path: /-/ready, port: 9090}}
+      volumeMounts: [{name: config, mountPath: /etc/prometheus}]
+  volumes: [{name: config, configMap: {name: prometheus}}]
+YAML
+k wait --for=condition=Ready pod/prometheus --timeout=180s >/dev/null || fail "Prometheus is not ready"
+forward prometheus 9090
+prometheus="$url"
+forward split-p0-0
+job="$namespace/split"
+prometheus_check up "$prometheus" 90 "$job" split-p0-0 split-p0-1 split-p1-0 split-p1-1 || fail "up is not 1 for every pod"
+prometheus_check rules "$prometheus" 60 "$here/../alerts/rations.yaml" || fail "a rule is not evaluated"
+prometheus_check nearly_full "$prometheus" 60 0 || fail "partition 0 is nearly full at first"
+stored=0
+until prometheus_check nearly_full "$prometheus" 5 1 2>/dev/null; do
+  [ "$stored" -lt 200000 ] || fail "partition 0 is not nearly full with $stored records"
+  stored=$((stored + 20000))
+  records load "$url" "$stored" || fail "the records are not stored"
+done
+prometheus_check fires "$prometheus" 150 "$job" || fail "RationsPartitionNearlyFull does not fire for partition 0"
+prometheus_check rules "$prometheus" 10 "$here/../alerts/rations.yaml" || fail "a rule has an error"
 drop
 
 # One partition, nearly full from about 10 MiB of data on, that may become two.

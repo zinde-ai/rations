@@ -286,6 +286,11 @@ pub struct ServerConfig {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub metrics_interval_secs: u64,
+
+    /// Address (`ip:port`) where Prometheus can scrape the metrics of this node, with
+    /// `GET /metrics`. It has no login. Without it, or if it is empty, there is no such port.
+    #[arg(long, env = "RATIONS_METRICS_LISTEN")]
+    pub metrics_listen: Option<String>,
 }
 
 /// How a node learns whether it is the master.
@@ -322,6 +327,29 @@ impl ServerConfig {
             .filter(|endpoint| !endpoint.is_empty())
             .map(OtlpExporter::new)
             .transpose()
+    }
+
+    /// The address of `--metrics-listen`, `None` without one, or why it cannot be used.
+    pub fn metrics_address(&self) -> Result<Option<SocketAddr>, MetricsError> {
+        let given = self.metrics_listen.as_deref();
+        let Some(given) = given.filter(|address| !address.is_empty()) else {
+            return Ok(None);
+        };
+        let address: SocketAddr = given.parse().map_err(|_| {
+            MetricsError(format!(
+                "--metrics-listen must be an address and a port such as 0.0.0.0:9464, not {given:?}"
+            ))
+        })?;
+        let (ip, grpc) = (address.ip(), self.listen.ip());
+        let same_ip = ip == grpc || ip.is_unspecified() || grpc.is_unspecified();
+        // Port 0 is any free one.
+        if same_ip && address.port() != 0 && address.port() == self.listen.port() {
+            return Err(MetricsError(format!(
+                "--metrics-listen ({address}) must have another port than --listen ({})",
+                self.listen
+            )));
+        }
+        Ok(Some(address))
     }
 
     /// The routing layout these flags describe: `None` without `--partition-peers`, else
@@ -584,6 +612,29 @@ mod tests {
             assert_eq!(parse("100").unwrap(), 100);
             assert!(parse("101").is_err() && parse("-1").is_err() && parse("x").is_err());
         }
+    }
+
+    #[test]
+    fn the_metrics_address_is_checked() {
+        let address = |flags: &[&str]| {
+            let flags = [&["rations-server"], flags].concat();
+            ServerConfig::parse_from(flags).metrics_address()
+        };
+        assert_eq!(address(&[]), Ok(None));
+        assert_eq!(address(&["--metrics-listen="]), Ok(None));
+        for fine in ["0.0.0.0:9464", "127.0.0.1:0", "[::1]:9464"] {
+            let given = format!("--metrics-listen={fine}");
+            assert_eq!(address(&[&given]), Ok(Some(fine.parse().unwrap())));
+        }
+        // The port of gRPC, which is then in use; not if each has an address of its own.
+        for taken in ["0.0.0.0:50051", "127.0.0.1:50051"] {
+            let why = address(&[&format!("--metrics-listen={taken}")]).unwrap_err();
+            assert!(why.to_string().contains("--metrics-listen"), "{why}");
+        }
+        let own = ["--listen=127.0.0.1:7000", "--metrics-listen=127.0.0.2:7000"];
+        assert!(address(&own).is_ok());
+        let any = ["--listen=127.0.0.1:0", "--metrics-listen=127.0.0.1:0"];
+        assert!(address(&any).is_ok());
     }
 
     #[test]

@@ -108,8 +108,10 @@ the partition keeps its data even if all its pods sit on the drained node. Note:
 - Kubernetes refuses to evict a pod that two budgets match, so do not add one of your own for these pods.
 
 **NetworkPolicy.** With `networkPolicy.enabled` only the pods of the release, the controller of the release (with
-`autoGrow`) and the clients in `networkPolicy.allowFrom` may connect to the data pods, and only to the gRPC port. While
-the list is empty, no client outside the release can connect. Each entry is a peer as in a Kubernetes NetworkPolicy:
+`autoGrow`) and the clients in `networkPolicy.allowFrom` may connect to the gRPC port of the data pods. While
+the list is empty, no client outside the release can connect. The port of `metrics.scrapePort` is open only to the peers
+in `networkPolicy.allowMetricsFrom`, who do not get the gRPC port by it; while that list is empty it is closed. Each
+entry is a peer as in a Kubernetes NetworkPolicy:
 
 ```yaml
 networkPolicy:
@@ -118,6 +120,9 @@ networkPolicy:
     - podSelector: {matchLabels: {app: shop}}          # pods in the namespace of the release
     - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: jobs}}
     - ipBlock: {cidr: 192.0.2.0/28}                    # addresses outside the cluster
+  allowMetricsFrom:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+      podSelector: {matchLabels: {app.kubernetes.io/name: prometheus}}
 ```
 
 Keep the range of an `ipBlock` narrow. It must not cover the addresses of the pods, because that could let every pod
@@ -296,7 +301,8 @@ them.
   or set `podDisruptionBudget.enabled=false`. The chart makes them by default, also with `--reuse-values`, and
   Kubernetes refuses to evict a pod that two budgets match, so a drain would not end.
 - **Turning the budgets or the NetworkPolicy on or off** restarts no pod. Name the clients in `networkPolicy.allowFrom`
-  in the same upgrade that turns the policy on.
+  in the same upgrade that turns the policy on, and with `metrics.scrapePort` the Prometheus in
+  `networkPolicy.allowMetricsFrom`.
 - **Changing `replicas`** restarts no running pod. New pods add themselves to the slot table when they
   start. After scaling down, the removed pods stay in it until some pod restarts: until then calls that
   try one skip it.
@@ -882,6 +888,7 @@ for it.
 | `server.forwardRetryMs` | `300` | `--forward-retry-ms` | Wait before the pods of a partition are tried a second time when none took a forwarded request. |
 | `metrics.otlpEndpoint` | `""` | `--metrics-otlp-endpoint` | Where every pod sends its OpenTelemetry metrics: a full URL such as `http://otel-collector:4318/v1/metrics`. Empty: nothing is sent. Changing it restarts the pods. See [Metrics](#metrics). |
 | `metrics.intervalSecs` | `15` | `--metrics-interval-secs` | Seconds between two sends; must be above 0. |
+| `metrics.scrapePort` | `0` | `--metrics-listen` | The port on which every pod answers `GET /metrics` for a Prometheus that scrapes it, such as `9464`. `0` or empty: none. Changing it restarts the pods. No Service names the port, and it has no login. The chart refuses a value that is not a whole number from 1 to 65535 or that is the one of `port`. See [Metrics](#metrics). |
 | `autoGrow.enabled` | `false` | controller | A controller pod adds partitions by itself (see [Let the cluster grow by itself](#let-the-cluster-grow-by-itself)). Raising `partitions` to a number that it has reached restarts the pods of those partitions once: **with `replicas: 1` and neither `persistence.enabled` nor `s3.bucket` their keys are then gone**. The chart refuses it without `autoGrow.maxPartitions` and with `server.memoryGuardPercent: 0`. |
 | `autoGrow.maxPartitions` | `""` | `--max-partitions` | The most partitions there may be; must be set with `autoGrow.enabled`, from 1 to 5040, and not below `partitions`. Never set it below the live number. |
 | `autoGrow.thresholdPercent` | `70` | `--threshold-percent` | Percent of the threshold of `server.memoryGuardPercent` above which a partition is nearly full, from 1 to 100. |
@@ -900,8 +907,9 @@ for it.
 | `service.type` | `ClusterIP` | client Service | Type of the client Service. |
 | `service.annotations` | `{}` | client Services | Annotations of the client Service and of the headless client Service. |
 | `podDisruptionBudget.enabled` | `true` | PodDisruptionBudget | A budget per partition, so that a node drain evicts one pod of it at a time. With `replicas: 1` there is none. See [Install](#install). |
-| `networkPolicy.enabled` | `false` | NetworkPolicy | Only the pods of the release and the clients in `networkPolicy.allowFrom` may connect to the data pods. Needs a network plugin that enforces such policies. See [Install](#install). |
+| `networkPolicy.enabled` | `false` | NetworkPolicy | Only the pods of the release and the clients in `networkPolicy.allowFrom` may connect to the data pods, and those in `networkPolicy.allowMetricsFrom` to the metrics. Needs a network plugin that enforces such policies. See [Install](#install). |
 | `networkPolicy.allowFrom` | `[]` | NetworkPolicy | The clients that may connect: a list of Kubernetes `NetworkPolicyPeer` (`podSelector`, `namespaceSelector`, `ipBlock`). Empty: no app can connect. |
+| `networkPolicy.allowMetricsFrom` | `[]` | NetworkPolicy | Who may connect to the port of `metrics.scrapePort`, and by this to no other: a list of the same kind. Empty: that port is closed. Changing it restarts no pod. |
 | `terminationGracePeriodSeconds` | `30` | pod | Grace period of a pod. How to choose it: [Failover](#failover), "Choosing". |
 | `podAnnotations` | `{}` | pod | Extra pod annotations. |
 | `podLabels` | `{}` | pod | Extra pod labels. |
@@ -967,6 +975,7 @@ the chart has no value for (through `extraEnv`). The chart sets `--election kube
 | `--ack-timeout-ms` | `RATIONS_ACK_TIMEOUT_MS` | `30000` | How long an `ALL` write waits for its acks before `DEADLINE_EXCEEDED` (a shorter client deadline wins). Keep it below 35000: a forwarded call is cut off after 35 s and the client's own `grpc-timeout` is not passed on to it. |
 | `--metrics-otlp-endpoint` | `RATIONS_METRICS_OTLP_ENDPOINT` | none | Where the server sends its OpenTelemetry metrics, by OTLP over HTTP: the full URL, path included. Without it, or if it is empty, nothing is sent. See [Metrics](#metrics). |
 | `--metrics-interval-secs` | `RATIONS_METRICS_INTERVAL_SECS` | `15` | Seconds between two sends of the metrics; above 0. Only used with `--metrics-otlp-endpoint`. |
+| `--metrics-listen` | `RATIONS_METRICS_LISTEN` | none | Address (`ip:port`) where the server answers `GET /metrics` for a Prometheus that scrapes it. Without it, or if it is empty, there is no such port. It has no login and no TLS. See [Metrics](#metrics). |
 
 The server refuses to start when `--partition-peers` or `--layout-peers` lists a number of partitions
 other than `--partitions` or more than 5040, when only one of `--slot-table-name` and `--layout-peers`
@@ -974,8 +983,9 @@ is set or `--partition-peers` is set too, when neither the slot table nor `--lay
 partition, when a local snapshot holds keys of other partitions (see
 [Upgrade and uninstall](#upgrade-and-uninstall)), when `--election kubernetes` is set and `--lease-renew-ms` is not above 0 and below
 `--lease-duration-ms`, when `--s3-bucket` is set and a sink setting that must be above 0 is 0, when
-`--memory-guard-percent` or `--memory-warn-percent` is above 100, when `--metrics-interval-secs` is 0, or when
-`--metrics-otlp-endpoint` is not an `http` or `https` URL.
+`--memory-guard-percent` or `--memory-warn-percent` is above 100, when `--metrics-interval-secs` is 0, when
+`--metrics-otlp-endpoint` is not an `http` or `https` URL, or when `--metrics-listen` is not an address with a port, is
+in use, or has the port of `--listen`.
 
 ## Controller flags
 
@@ -1436,8 +1446,14 @@ readiness probe), while `rations.v1.Replication` is
 
 ## Metrics
 
-Every pod can send OpenTelemetry metrics by OTLP over HTTP, to an OpenTelemetry collector or straight to a
-Prometheus that takes OTLP. It is off by default. To turn it on, name the full URL of the receiver:
+Every pod can send its metrics, offer them to a Prometheus that scrapes it, or both. The names, labels and values in
+Prometheus are the same, and so are the [alert rules](#alerts). Both are off by default. Use only one of them for
+the same Prometheus: the series would be the same ones there, written from two sides.
+
+### Send the metrics
+
+The pods send OpenTelemetry metrics by OTLP over HTTP, to an OpenTelemetry collector or straight to a
+Prometheus that takes OTLP. To turn it on, name the full URL of the receiver:
 
 ```sh
 helm upgrade rations deploy/helm/rations --namespace rations --reuse-values \
@@ -1446,7 +1462,7 @@ helm upgrade rations deploy/helm/rations --namespace rations --reuse-values \
 
 - **With a collector**: its `otlp` receiver with the `http` protocol, by default on port 4318 at `/v1/metrics`.
 - **With Prometheus** 3: start it with `--web.enable-otlp-receiver`; the URL is
-  `http://<prometheus>:9090/api/v1/otlp/v1/metrics`. The pods are not scrape targets, so there is no `up` for them.
+  `http://<prometheus>:9090/api/v1/otlp/v1/metrics`. Pods that only send are not scrape targets, so there is no `up` for them.
 - **The pods restart once**, one at a time per partition, when the endpoint is set, changed or removed.
 - **A NetworkPolicy** that limits what the pods may reach must let them out to the receiver.
 - **A token or another header** goes into the variable `OTEL_EXPORTER_OTLP_HEADERS` (`name=value`, separated by commas),
@@ -1459,9 +1475,74 @@ helm upgrade rations deploy/helm/rations --namespace rations --reuse-values \
   `job="<namespace>/<release>"` and `instance="<pod>"` of them. The variables `OTEL_SERVICE_NAME` and
   `OTEL_RESOURCE_ATTRIBUTES` of `extraEnv` replace what the chart sets. Without the chart the name is `rations-server`.
 
+### Let Prometheus scrape the metrics
+
+With a scrape port every pod of every partition answers `GET /metrics` in the text format of Prometheus:
+
+```sh
+helm upgrade rations deploy/helm/rations --namespace rations --reuse-values --set metrics.scrapePort=9464
+```
+
+Prometheus has to find the pods itself, because no Service names the port. This scrape config finds those of all
+releases in all namespaces that it may list pods in:
+
+```yaml
+scrape_configs:
+  - job_name: rations
+    kubernetes_sd_configs:
+      - role: pod
+    relabel_configs:
+      # The container port `metrics` of the data pods.
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name, __meta_kubernetes_pod_container_port_name]
+        regex: rations;metrics
+        action: keep
+      # <namespace>/<release>, and the pod.
+      - source_labels: [__meta_kubernetes_namespace, __meta_kubernetes_pod_label_app_kubernetes_io_instance]
+        separator: /
+        target_label: job
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: instance
+```
+
+With the Prometheus Operator a `PodMonitor` does the same. Give it the labels that the `podMonitorSelector` of your
+Prometheus asks for:
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: rations
+  namespace: rations                # that of the release
+  labels: {release: prometheus}
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: rations}
+  podMetricsEndpoints:
+    - port: metrics
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_namespace, __meta_kubernetes_pod_label_app_kubernetes_io_instance]
+          separator: /
+          targetLabel: job
+        - sourceLabels: [__meta_kubernetes_pod_name]
+          targetLabel: instance
+```
+
+- **Keep `job` and `instance` as they are here.** The alerts tell two clusters apart by `job`. They are also what the
+  pods send, unless `fullnameOverride` is set: then `job` has the release here and the full name there.
+- **The pods restart once**, one at a time per partition, when the port is set, changed or removed.
+- **The port has no login and no TLS.** With `networkPolicy.enabled` it is closed until `networkPolicy.allowMetricsFrom`
+  names the Prometheus (see [Install](#install)).
+- **While a pod starts and loads its snapshot** it answers 503, so `up` is 0 for it. Another path gets 404 and another
+  method 405.
+- **A client that sends nothing or does not read** holds up nobody else. Each connection has one request and
+  ends after at most 10 s.
+- **The controller** of `autoGrow` has no metrics.
+
+### What is measured
+
 All metrics named `rations.*` have the attribute `rations.partition` (in Prometheus `rations_partition`). "Master only" means
 that the other pods of the partition do not report the metric. A number that is unknown, such as the limit of a pod
-without a memory limit, is not reported. They are read when they are sent; the names in Prometheus are those of its
+without a memory limit, is not reported. They are read when they are sent or scraped; the names in Prometheus are those of its
 default translation.
 
 | Metric | In Prometheus | Kind, unit | Meaning |
@@ -1500,8 +1581,8 @@ deadline passed, counts as `CANCELLED`. Calls between pods and health probes are
 - `RationsWritesRefused` (critical): a partition refused calls that add data within the last 5 minutes.
 - `RationsSnapshotFailing` (warning): a [local snapshot](#local-snapshots-persistent-volumes) of a pod failed within the
   last 15 minutes. With a snapshot interval above 15 minutes it ends between two failures.
-- `RationsNoMetrics` (warning): no pod of a partition sent metrics for 5 minutes. It ends when one sends again, or one
-  day after the last metric.
+- `RationsNoMetrics` (warning): there were no metrics of any pod of a partition for 5 minutes. It ends when there are
+  again, or one day after the last metric.
 
 To load them:
 
@@ -1517,7 +1598,7 @@ To load them:
 
 - **A Prometheus that scrapes a collector** needs `honor_labels: true` in the scrape config of the collector. Without it
   `job` is that of the collector for every cluster, and the alerts mix the clusters up.
-- **After `helm uninstall`** `RationsNoMetrics` fires for a day, unless you silence it. A cluster that never sent metrics
+- **After `helm uninstall`** `RationsNoMetrics` fires for a day, unless you silence it. A cluster that never had metrics
   fires nothing.
 
 `make alerts-test` tests the rules, also with a real server that is filled until it refuses writes.
@@ -1542,8 +1623,8 @@ To load them:
   silent pod among themselves, but the client's own connection to it only breaks later, and one deadline covers
   all tries of a call. A pod that dies or closes its connections is not affected: the client tries another one at once.
 - **One region** per cluster.
-- **Metrics are only sent, not served:** a pod has no endpoint that Prometheus could scrape (see
-  [Metrics](#metrics)).
+- **The port for Prometheus has no TLS and no login**, and answers only in the text format, without compression (see
+  [Let Prometheus scrape the metrics](#let-prometheus-scrape-the-metrics)).
 - Collection and index creation and drop go to every partition and are idempotent; one that fails on some
   partitions leaves the others changed until the client retries.
 - Returned fields of a record can come in different orders on different replicas; compare by name or

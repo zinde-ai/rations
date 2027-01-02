@@ -50,10 +50,10 @@ fail() {
 }
 
 # Sets `url` to an address on this machine that leads to the pod.
-forward() { # pod
+forward() { # pod, port (default: gRPC)
   local out="$tmp.$1" port="" i
   # Not by `k`: `$!` would be the shell that runs it, and kubectl would outlive that one.
-  kubectl --context "$KUBE_CONTEXT" -n "$namespace" port-forward "pod/$1" :50051 >"$out" 2>&1 &
+  kubectl --context "$KUBE_CONTEXT" -n "$namespace" port-forward "pod/$1" ":${2:-50051}" >"$out" 2>&1 &
   forwards="$forwards $!"
   for i in $(seq 100); do
     port="$(sed -n 's/^Forwarding from 127.0.0.1:\([0-9]*\) .*/\1/p' "$out")"

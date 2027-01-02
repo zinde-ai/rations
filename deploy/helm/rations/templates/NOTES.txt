@@ -78,3 +78,7 @@ see docs/OPERATIONS.md in the rations repository.
 WARNING: networkPolicy.enabled is on and networkPolicy.allowFrom is empty: no app can connect to this cluster.
 Name the clients in networkPolicy.allowFrom.
 {{- end }}
+{{- if and $policy.enabled (include "rations.scrapePort" .) (not $policy.allowMetricsFrom) }}
+WARNING: networkPolicy.enabled is on and networkPolicy.allowMetricsFrom is empty: no Prometheus can connect to
+metrics.scrapePort. Name it in networkPolicy.allowMetricsFrom.
+{{- end }}

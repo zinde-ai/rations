@@ -77,6 +77,7 @@ mod route;
 mod routed;
 pub mod router;
 pub mod saved_table;
+pub mod scrape;
 mod service;
 pub mod sink;
 mod slot_copy;
@@ -451,7 +452,7 @@ pub struct Node {
     /// How many local snapshots have failed.
     snapshot_failures: SnapshotFailures,
     /// Where [`serve`] records how long the calls of clients take; empty: nowhere.
-    call_times: std::sync::OnceLock<opentelemetry::metrics::Histogram<f64>>,
+    call_times: parking_lot::Mutex<Vec<opentelemetry::metrics::Histogram<f64>>>,
     /// The most calls of clients at once; 0: no limit.
     max_calls: u32,
     /// The most bytes of a reply to a search or a key listing; 0: no limit.
@@ -564,7 +565,7 @@ impl Node {
             memory_warning: None,
             refusals: AtomicU64::new(0),
             snapshot_failures: SnapshotFailures::default(),
-            call_times: std::sync::OnceLock::new(),
+            call_times: parking_lot::Mutex::default(),
             max_calls: 0,
             max_reply_bytes: 0,
             keep_alive: KEEP_ALIVE,
@@ -1462,7 +1463,7 @@ pub async fn serve(
             let _ = stream.set_nodelay(true);
         })
     });
-    let times = node.call_times.get().cloned();
+    let times = node.call_times.lock().as_slice().into();
     let max_calls = node.max_calls;
     let (ping_after, ping_timeout) = node.keep_alive;
     let closing = Arc::clone(&node);

@@ -1642,6 +1642,31 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   `rations-server`.
 - **Decided (picked by Claude, 2027-01-01):** the tables go to standard output and the progress to standard error, and
   the command does not change `docs/BENCHMARKS.md`, so that the user can look at the result first.
+- **Decided (owner, 2027-01-02):** a pod can also offer its metrics to a Prometheus that scrapes it. This stands next to the
+  push of 2026-12-25 and replaces nothing.
+- **Decided (picked by Claude, 2027-01-02):** the scrape port is off by default, like the push. An upgrade then restarts no
+  pod, and no port without a login opens unasked.
+- **Decided (picked by Claude, 2027-01-02):** the metrics have a port of their own with plain HTTP, and no Service names it.
+  Prometheus scrapes each pod itself, a client Service that is open to the outside must not show the metrics, and a
+  NetworkPolicy can treat the two ports differently.
+- **Decided (picked by Claude, 2027-01-02):** the Helm setting is one value, `metrics.scrapePort`, and the examples use 9464, the
+  usual port of OpenTelemetry's exporters for Prometheus.
+- **Decided (picked by Claude, 2027-01-02):** `networkPolicy.allowMetricsFrom` is a list of its own, because a Prometheus needs no
+  right to read or write data. The examples select a namespace and pods, never a broad range of addresses.
+- **Decided (picked by Claude, 2027-01-02):** `job` and `instance` come from the scrape config in the guide, not from the endpoint.
+  Prometheus sets these two itself, and the alerts then tell two clusters apart as they do with the push.
+- **Decided (picked by Claude, 2027-01-02):** while the snapshot loads the endpoint answers 503. There are no numbers yet, and an
+  empty answer with 200 would look healthy. The port is opened before the load, so one that is in use is found out at once.
+- **Decided (picked by Claude, 2027-01-02):** the text format is written in our own code from the numbers that the OpenTelemetry
+  library collects. The HTTP side uses `hyper` and `hyper-util`, which were in `Cargo.lock` already, and not `axum`, whose
+  server has no time limit for a connection that stays silent.
+- **Decided (picked by Claude, 2027-01-02):** push and scrape each have an OpenTelemetry pipeline of their own, made from the
+  same list of instruments. In one pipeline the library lets the reading for one also leave numbers for the other, which
+  would then report once more what is gone, such as the lag of a replica after a failover.
+- **Decided (picked by Claude, 2027-01-02):** a connection to the metrics port has one request and ends after at most 10 s, which is
+  the usual time limit of a scrape, so that silent clients do not pile up.
+- **Decided (picked by Claude, 2027-01-02):** `--metrics-listen` with the port of `--listen` stops the start and says so. The error
+  would otherwise name only the other one.
 
 ## Open questions
 The owner answers each, or an agent chooses (see the top of this file). Delete the line
