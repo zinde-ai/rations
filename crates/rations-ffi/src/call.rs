@@ -62,8 +62,8 @@
 //! its score (as text) when asked, then its payload (nil when it has none) when asked.
 //!
 //! A **definition**: name (string); `u32` n and n prefixes (strings); filter (string, empty for
-//! none); `u8` 1 and an `f64` default score, or `u8` 0; language (string, empty for the
-//! default); `u32` n and n storage options (`u8`, the variants of
+//! none); `u8` 1 and an `f64` default score, or `u8` 0; language (string, empty for
+//! `english`), the analyzer of text fields that name none; `u32` n and n storage options (`u8`, the variants of
 //! [`StorageOption`]: 0 `MaxTextFields`, 1 `NoOffsets`, 2 `NoHl`, 3 `NoFields`, 4 `NoFreqs`);
 //! `u32` n and n fields; `u32` n and n custom analyzers (name, analyzer definition); `i64` priority
 //! (0 for none; one that does not fit in 32 bits is an error).

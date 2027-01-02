@@ -966,6 +966,7 @@ fn done_already(defs: &[Option<IndexDef>], added: &[Attribute]) -> Vec<bool> {
     let others = |def: &IndexDef| -> Vec<Attribute> {
         let named = |a: &&Attribute| added.iter().any(|b| b.field_name() == a.field_name());
         let versions = def.attributes.iter().filter(named);
+        let added = def.in_its_language(added);
         versions.filter(|a| !added.contains(a)).cloned().collect()
     };
     let lacking = defs.iter().flatten().filter(|def| !has_all(def, added));
@@ -982,9 +983,11 @@ fn done_already(defs: &[Option<IndexDef>], added: &[Attribute]) -> Vec<bool> {
         .collect()
 }
 
-/// Whether `def` has each of `added` with the same options.
+/// Whether `def` has each of `added` with the same options, those that its language gives included.
 fn has_all(def: &IndexDef, added: &[Attribute]) -> bool {
-    added.iter().all(|a| def.attributes.contains(a))
+    def.in_its_language(added)
+        .iter()
+        .all(|a| def.attributes.contains(a))
 }
 
 /// The refusal of a change whose fields `added` are all there, worded as `FT._ALTERCHECK` does.
@@ -2273,12 +2276,22 @@ mod tests {
             decoded.attributes[0].library_tag().map(|t| t.stem),
             Some(false)
         );
-        // The option is a TEXT's only, and a language other than English is refused.
-        assert_eq!(
-            error("FT.CREATE x LANGUAGE german SCHEMA f TAG"),
-            "ERR the language german is not supported by Rations"
-        );
-        assert!(parse_create(&args("FT.CREATE x LANGUAGE English SCHEMA f TEXT")).is_ok());
+        // The option is a TEXT's only, and a language is refused by name if there is none like it, also
+        // without a TEXT. It is read in any case.
+        for language in ["klingon", "Klingon", "standard", "keyword"] {
+            assert_eq!(
+                error(&format!("FT.CREATE x LANGUAGE {language} SCHEMA f TAG")),
+                format!("ERR the language {language} is not supported by Rations")
+            );
+        }
+        for (language, analyzer) in [("English", "english"), ("Spanish", "spanish")] {
+            let line = format!("FT.CREATE x LANGUAGE {language} SCHEMA f TEXT g TEXT NOSTEM");
+            let fields = parse_create(&args(&line)).unwrap().attributes;
+            let analyzers: Vec<_> = fields.iter().map(Attribute::analyzer_name).collect();
+            assert_eq!(analyzers, [Some(analyzer), Some("standard")]);
+        }
+        // A hash field that names the language of its record stays refused.
+        assert!(error("FT.CREATE x LANGUAGE_FIELD l SCHEMA f TEXT").contains("LANGUAGE_FIELD"));
     }
 
     #[test]

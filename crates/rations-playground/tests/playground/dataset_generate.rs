@@ -426,6 +426,7 @@ async fn a_preview_takes_fields_or_an_index() {
     for (body, word) in [
         (json!({"index": "one", "fields": fields}), "either"),
         (json!({"index": "one", "fields": []}), "either"),
+        (json!({"index": "one", "language": "spanish"}), "language"),
         (json!({"seed": 1}), "either"),
         (json!({"index": null, "fields": null}), "either"),
         (json!({"fields": []}), "empty"),
@@ -445,6 +446,63 @@ async fn a_preview_takes_fields_or_an_index() {
         assert!(error.contains(word), "{body}: {error}");
     }
     assert!(hashes(&lab).await.is_empty());
+    lab.stop().await;
+}
+
+/// The form shows the rows before there is an index: they are the ones that are written then.
+#[tokio::test]
+async fn a_preview_in_a_language_shows_the_rows_that_are_written() {
+    let lab = Lab::start().await;
+    // One kind of text field each, as they make their values in different ways.
+    let fields = json!([
+        {"name": "title", "type": "text"},
+        {"name": "headline", "type": "text", "no_stem": true},
+        {"name": "summary", "type": "text", "no_index": true},
+        {"name": "description", "type": "text", "analyzer": "english"},
+        {"name": "body", "type": "text", "languages": [{"code": "en", "analyzer": "english"}]},
+        {"name": "city", "type": "tag"},
+    ]);
+    let preview = async |language: &str| {
+        let body = json!({"fields": fields, "language": language, "seed": 3});
+        post(&lab, StatusCode::OK, PREVIEW, body).await
+    };
+    let english = preview("english").await;
+    assert_eq!(preview("").await, english);
+    for language in ["english", "spanish", "Spanish", "german"] {
+        let (name, prefix) = (format!("in_{language}"), format!("{language}:"));
+        let index =
+            json!({"name": name, "prefixes": [prefix], "fields": fields, "language": language});
+        post(&lab, StatusCode::CREATED, "/api/lab/indexes", index).await;
+        let load = json!({"index": name, "count": 5, "seed": 3});
+        post(&lab, StatusCode::OK, "/api/datasets/generate/load", load).await;
+
+        let shown = preview(language).await;
+        let written = hashes(&lab).await;
+        let mut written: Vec<Value> = written
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(_, fields)| json!(fields))
+            .collect();
+        let mut rows = shown["rows"].as_array().unwrap().clone();
+        for list in [&mut rows, &mut written] {
+            list.sort_by_key(Value::to_string);
+        }
+        assert_eq!(rows, written, "{language}");
+
+        // Only the plain text field follows the language.
+        let spanish = language.eq_ignore_ascii_case("spanish");
+        for (row, in_english) in shown["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(english["rows"].as_array().unwrap())
+        {
+            assert_eq!(row["title"] != in_english["title"], spanish, "{row}");
+            for other in ["headline", "summary", "description", "body.en"] {
+                assert_eq!(row[other], in_english[other], "{language}");
+            }
+        }
+    }
     lab.stop().await;
 }
 

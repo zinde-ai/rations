@@ -47,8 +47,8 @@ type IndexField struct {
 	// WithSuffixTrie is kept on a text or tag field and changes nothing.
 	WithSuffixTrie bool
 	// Analyzer is the analyzer of a text field: a built-in one ("english", "standard", "keyword" or
-	// another language, such as "spanish" or "japanese") or one of IndexDefinition.Analyzers. Empty means english,
-	// or standard with NoStem; the two cannot be given together.
+	// another language, such as "spanish" or "japanese") or one of IndexDefinition.Analyzers. Empty means
+	// that of IndexDefinition.Language, or standard with NoStem; the two cannot be given together.
 	Analyzer string
 	// Languages are the languages of a text field, at most 64. Each is a version of the field: a
 	// text field of its own that reads the hash field "name.code". The hash field Name itself is
@@ -163,8 +163,8 @@ type IndexDefinition struct {
 	Filter string
 	// DefaultScore is the score of a document, from 0 to 1; nil means 1.
 	DefaultScore *float64
-	// Language is the language of the index's stems; empty means english, the only one. The
-	// languages that the text of a field is written in are IndexField.Languages.
+	// Language is the language of the index; empty means english. It is the built-in analyzer, such as
+	// "spanish", of each text field without Analyzer, NoStem and Languages, also of one that is added later.
 	Language       string
 	StorageOptions []StorageOption
 	Fields         []IndexField

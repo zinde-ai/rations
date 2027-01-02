@@ -263,7 +263,7 @@ const OPTIONS: &[(&str, Place)] = &[
     ("CreateIndexRequest.prefixes", Body("prefixes")),
     ("CreateIndexRequest.filter", Body("filter")),
     ("CreateIndexRequest.default_score", Body("default_score")),
-    ("CreateIndexRequest.language", Excluded(ONE_LANGUAGE)),
+    ("CreateIndexRequest.language", Body("language")),
     (
         "CreateIndexRequest.storage_options",
         Excluded("they say how the server stores the index, no answer depends on them"),

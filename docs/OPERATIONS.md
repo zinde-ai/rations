@@ -217,6 +217,9 @@ them.
 - **Set synonym groups only once every pod runs a version that knows them.** The same holds as for a priority: a
   replica of an older version that receives one can read none of its indexes. Delete the groups before a rollback
   to such a version.
+- **Create an index with a `language` other than `english` only once every pod runs a version that has the option.**
+  A pod of an older version refuses its definition as damaged, so it cannot read that index. Drop such an index
+  before a rollback to such a version.
 - **Use `should` and `~` in a search only once every pod runs a version that knows them.** A pod of an older version
   ignores the field `should` without an error, so the order lacks its words, and `should` alone finds nothing. It
   refuses a `~` in a query string.

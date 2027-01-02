@@ -30,6 +30,7 @@ mod lab_documents_edge;
 mod lab_expression_bounds;
 mod lab_fields;
 mod lab_fields_edge;
+mod lab_index_language;
 mod lab_indexes;
 mod lab_indexes_edge;
 mod lab_indexes_filter_depth;

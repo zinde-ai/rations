@@ -222,7 +222,7 @@ function labRowOptions(editor, row, draw) {
     sync();
     if (!row.languages.length) {
       options.push(el("label", { class: "sl-inline" }, "analyzer",
-        labRowAnalyzer(editor, row, { "data-f": "analyzer" }, el("option", { value: "" }, "default (english)"), sync)));
+        labRowAnalyzer(editor, row, { "data-f": "analyzer" }, el("option", { value: "" }, "the language of the index"), sync)));
     }
     options.push(el("button", {
       type: "button", class: "btn small", "data-add-language": "", title: "The text of this field in one more language",

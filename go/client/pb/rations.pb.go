@@ -8501,8 +8501,9 @@ type IndexField struct {
 	Weight         *float64 `protobuf:"fixed64,12,opt,name=weight,proto3,oneof" json:"weight,omitempty"`
 	WithSuffixTrie bool     `protobuf:"varint,13,opt,name=with_suffix_trie,json=withSuffixTrie,proto3" json:"with_suffix_trie,omitempty"`
 	// The analyzer of a text field: a built-in one (`english`, `standard`, `keyword` or another
-	// language, such as `spanish` or `chinese`) or one of the `analyzers` of the index. Absent: `english`, or
-	// `standard` with `no_stem`; the two cannot be given together. GetIndex shows it if it was given.
+	// language, such as `spanish` or `chinese`) or one of the `analyzers` of the index. Absent: that of the
+	// `language` of the index (`english` if it has none), or `standard` with `no_stem`; the two cannot be given
+	// together. GetIndex shows it if it was given or came from a `language` other than english.
 	Analyzer *string `protobuf:"bytes,14,opt,name=analyzer,proto3,oneof" json:"analyzer,omitempty"`
 	// The languages of a text field, at most 64. Each is a version of the field: a text field of its
 	// own that reads the hash field `name.code`. The hash field `name` is then not indexed.
@@ -9471,8 +9472,10 @@ type CreateIndexRequest struct {
 	Filter string `protobuf:"bytes,3,opt,name=filter,proto3" json:"filter,omitempty"`
 	// The default score of a document, from 0 to 1; absent means 1.
 	DefaultScore *float64 `protobuf:"fixed64,4,opt,name=default_score,json=defaultScore,proto3,oneof" json:"default_score,omitempty"`
-	// The language of the stems of the index; empty means english, the only language accepted. The
-	// `languages` of a field name the languages its text is written in.
+	// The language of the index: the built-in analyzer, such as `spanish`, of each text field that has no
+	// `analyzer`, `no_stem` or `languages`, also of a field that is added later. Empty means english. Any case is
+	// read; `standard`, `keyword` and a custom analyzer are refused. Use another language than english only when
+	// every pod runs a version that knows this: an older pod cannot read the index.
 	Language       string               `protobuf:"bytes,5,opt,name=language,proto3" json:"language,omitempty"`
 	StorageOptions []IndexStorageOption `protobuf:"varint,6,rep,packed,name=storage_options,json=storageOptions,proto3,enum=rations.v1.IndexStorageOption" json:"storage_options,omitempty"`
 	Fields         []*IndexField        `protobuf:"bytes,7,rep,name=fields,proto3" json:"fields,omitempty"`

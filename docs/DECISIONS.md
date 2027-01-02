@@ -256,9 +256,28 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   say what it can cost. One match takes time linear in the text, but the tokenizers walk over all the
   matches of a text, which takes at worst quadratic time (`a[^b]*b|a` on a long run of `a`). Only who
   defines an index or calls `analyze` writes patterns.
-- **Decided (owner, 2026-12-15):** stemming is English only (`rust-stemmers`, Snowball); another
-  `language`, and a hash field that names the language of its document, are refused until the owner
-  asks for them.
+- **Decided (owner, 2026-12-15):** stemming is English unless an index or a field names another language
+  (`rust-stemmers`, Snowball). Another `language` of a search, and a hash field that names the language of its
+  document, are refused until the owner asks for them. The owner has asked for the `language` of an index.
+- **Decided (picked by Claude, 2027-01-02):** the language of an index means the built-in analyzer of that name, for each
+  indexed `text` field without `analyzer`, `no_stem` or `languages`. Stems, stopwords, highlights and scores then work
+  as for a field that names the analyzer, with no second set of rules.
+- **Decided (picked by Claude, 2027-01-02):** `chinese`, `japanese` and `korean` are languages of an index too, although they
+  have no stems: a user expects every language that an analyzer has. If the build or the dictionary lacks one,
+  creating the index fails at once, also without a `text` field, and not at a later alter.
+- **Decided (picked by Claude, 2027-01-02):** the definition keeps the language, in lower case, so that fields added later
+  follow it. It is written only when it is not English, so every other definition keeps its bytes.
+- **Decided (picked by Claude, 2027-01-02):** a field gets the analyzer of the language when it is created or added. On the
+  server the added fields get it from the stored definition before they are compared with those of a partition;
+  otherwise an alter that is sent again would not see that a partition is done.
+- **Decided (picked by Claude, 2027-01-02):** a pod of an earlier version refuses a definition with another language, as it does
+  for a new filter, and does not read it wrongly as English.
+- **Decided (picked by Claude, 2027-01-02):** `no_stem` stays `standard`, with English stopwords, in an index with another
+  language. It is defined so, and another meaning would need one more analyzer for each language.
+- **Decided (picked by Claude, 2027-01-02):** an unknown language of an index keeps the error
+  `the language klingon is not supported by Rations`, which callers may know.
+- **Decided (picked by Claude, 2027-01-02):** `GetIndex` shows `spanish` for a field that got it from the index, and still no
+  analyzer for a field of an English index that names none. Replies about existing indexes stay as they were.
 - **Decided (owner, 2026-12-22):** more languages come after English works end to end, with ready-made
   libraries: first Spanish, German, French, Italian, Portuguese, Russian and Turkish, then Chinese,
   Japanese, Korean and, if a good library exists, Hindi. A specific new library was to

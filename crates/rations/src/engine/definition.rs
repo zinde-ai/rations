@@ -201,8 +201,9 @@ impl IndexField {
     /// [language](crate::analyzer::Language), such as `spanish`, or a
     /// [dictionary](crate::analyzer::Dictionary), such as `chinese`, which needs the Cargo feature
     /// of its name) or a custom analyzer of the index
-    /// ([`IndexDefinition::analyzer`]). Without it a field is `english`, or `standard` with
-    /// [`no_stem`](Self::no_stem); the two cannot be given together.
+    /// ([`IndexDefinition::analyzer`]). Without it a field has the analyzer of the
+    /// [language of the index](IndexDefinition::language), which is `english` if it names none, or
+    /// `standard` with [`no_stem`](Self::no_stem); the two cannot be given together.
     #[must_use]
     pub fn analyzer(mut self, name: &str) -> IndexField {
         self.analyzer = Some(name.to_owned());
@@ -219,7 +220,7 @@ impl IndexField {
     /// [`TextQuery::language`](super::TextQuery::language), and all of them by the name of the field.
     /// An [`analyzer`](Self::analyzer) or [`no_stem`](Self::no_stem) cannot be given with it.
     ///
-    /// This is not [`IndexDefinition::language`], which names the language of the stems of the index.
+    /// This is not [`IndexDefinition::language`], which names the analyzer of the plain text fields of the index.
     ///
     /// ```
     /// use rations::db::Config;
@@ -427,8 +428,23 @@ impl IndexDefinition {
         self
     }
 
-    /// The language of the index's stems: `english` is the only one. The languages that the text of
-    /// a field is written in are [`IndexField::languages`].
+    /// The language of the index, `english` without one: the built-in analyzer of each text field that
+    /// has no [`analyzer`](IndexField::analyzer), [`no_stem`](IndexField::no_stem) or
+    /// [`languages`](IndexField::languages), also of a field that is added later. It is the name of a
+    /// [language](crate::analyzer::Language) or a [dictionary](crate::analyzer::Dictionary), in any
+    /// case; creating the index refuses any other. It cannot be changed later.
+    ///
+    /// ```
+    /// use rations::db::Config;
+    /// use rations::engine::{IndexDefinition, IndexField, Rations, SearchOptions};
+    ///
+    /// let engine = Rations::new(Config::default());
+    /// let shop = IndexDefinition::new("shop").language("spanish").field(IndexField::text("title"));
+    /// engine.create_index(&shop)?;
+    /// engine.hash_set("item:1", &[("title", &b"zapatos rojos"[..])])?;
+    /// assert_eq!(engine.search("shop", "zapato", &SearchOptions::new())?.total, 1);
+    /// # Ok::<(), rations::Error>(())
+    /// ```
     #[must_use]
     pub fn language(mut self, language: &str) -> IndexDefinition {
         self.language = language.to_owned();

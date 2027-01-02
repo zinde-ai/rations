@@ -185,6 +185,29 @@ The other languages are:
 - `swedish`
 - `tamil`
 
+If all the texts of an index are in one language, name it once, as the `language` of the index. Every text field
+without an analyzer of its own then has the analyzer of that name, also one that you add later:
+
+```rust
+use rations::db::Config;
+use rations::engine::{IndexDefinition, IndexField, Rations, SearchOptions};
+
+let engine = Rations::new(Config::default());
+engine.create_index(&IndexDefinition::new("tienda")
+    .prefix("item:")
+    .language("spanish")
+    .field(IndexField::text("title"))
+    .field(IndexField::text("code").analyzer("keyword")))?; // keeps its own
+engine.hash_set("item:1", &[("title", &b"zapatos rojos"[..])])?;
+assert_eq!(engine.search("tienda", "zapato", &SearchOptions::new())?.total, 1);
+# Ok::<(), rations::Error>(())
+```
+
+In Go it is `Language: "spanish"` in the `IndexDefinition`. `chinese`, `japanese` and `korean` work too; `standard`,
+`keyword` and your own analyzers are no languages. A field with `no_stem` stays `standard`. The language of an index
+cannot be changed later. On a cluster, use another language than `english` only once every pod runs a version that
+has this option: an older pod cannot read such an index.
+
 Each language drops its own stopwords, such as `the` in English and `el` in Spanish; `standard` drops the
 English ones. In English a word under 4 bytes has no stem, so `run` does not find `Running Shoes`; in
 `spanish` a word needs 3 letters, so `mes` finds `meses`, and in the others 2: with `turkish`, `ev` finds

@@ -103,9 +103,9 @@ them in CamelCase (`sort_by` is `SortBy`), and `docs/FEATURES.md` gives the name
   - A part without a word (a tag, a range, a negation) is an error that says so, as it would do nothing. A group with a
     word may hold them: `~(red @brand:{acme})` raises only the records that match all of it.
   - Synonyms, stems, `verbatim`, `in_fields`, highlights and the languages of a field work in it as without `~`.
-- **Words:** a `text` field of an index is matched by its words, in any case. English stemming is
-  on. `no_stem` turns it off for a field and `verbatim` for a query. The option `language` of an
-  index and of a search takes only `english`; another one is refused by name. Phrases work on every
+- **Words:** a `text` field of an index is matched by its words, in any case. Stemming is on, in
+  English unless the index or the field says otherwise. `no_stem` turns it off for a field and `verbatim` for
+  a query. The option `language` of a search takes only `english`; another one is refused by name. Phrases work on every
   `text` field except a `keyword` or gram field (see **Analyzers**). `slop` and `in_order` apply to
   plain-word queries. An index with the storage option `NoOffsets` refuses all three.
 - **Analyzers:** an index definition may name an analyzer for each `text` field: a built-in one (`standard`,
@@ -287,6 +287,18 @@ them in CamelCase (`sort_by` is `SortBy`), and `docs/FEATURES.md` gives the name
   - `analyze` returns the terms an analyzer makes of a text, with their positions and byte ranges:
     a built-in one by name, one an index knows by name, or a definition given in the call. An
     unknown name or index is an error, and so is a text over 64 KiB (65,536 bytes).
+- **Language of an index:** the option `language` of a definition names the built-in analyzer of every indexed
+  `text` field that has no `analyzer`, `no_stem` or `languages`. Without it that is `english`.
+  - It is a language with stems, `chinese`, `japanese` or `korean`, in any case of letters. Any other name is
+    refused, `standard`, `keyword` and a custom analyzer among them, also in an index without a `text` field.
+    A language whose Cargo feature or dictionary is missing is refused as a field with that analyzer is.
+  - The field gets the analyzer when the index is created or `alter_index` adds the field, and `index_info`
+    shows it. The index keeps its language, also in a snapshot; it cannot be changed.
+  - `no_stem` means `standard`, with English stopwords, in every language.
+  - A query follows the analyzer of each field, so a search needs no option. A hash field that names the
+    language of its record is refused.
+  - A pod of an earlier version cannot read an index with another language than `english` and refuses its
+    definition as damaged. Use the option only when every pod runs a version that has it.
 - **Languages of a field:** a `text` field may declare `languages`, each a code with its analyzer
   (`description` with `en`: `english` and `es`: `standard`). Each is a **version** of the field, a
   `text` field of its own named `description.en` that reads the hash field of that name and has the
