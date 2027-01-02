@@ -86,7 +86,8 @@ addresses of the pods, so that it can spread its calls over them and go on when 
   The Rust client has them under the names of the library (`IndexField::analyzer`,
   `SearchOptions::filters`, `SearchOptions::should`, `Client::analyze`, …), and so has the Go client (`IndexField.Analyzer`,
   `TextQuery`, `Client.Analyze`), where the typed filters are `SearchOptions.FieldFilters`. An analyzer is
-  a name, so every language of the [guide](GUIDE.md#analyzers) works from every client. `japanese` and `korean`
+  a name, so every language of the [guide](GUIDE.md#analyzers) works from every client. An index has a `language`
+  too (`IndexDefinition.language` in Rust and `Language` in Go): the analyzer of its text fields that name none. `japanese` and `korean`
   need their [dictionaries](OPERATIONS.md#dictionaries-for-japanese-and-korean) on the server. The time a
   `regex_split` or `regex_capture` tokenizer takes has no limit: at worst it is quadratic in the length
   of the text, so keep patterns simple where values are long. The custom filters are `Lowercase`,
