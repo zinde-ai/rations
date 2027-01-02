@@ -1,11 +1,12 @@
 //! How long the calls of clients take, with their method and status: a service around the gRPC
-//! services of [`serve`](crate::serve) that records each call in a histogram.
+//! services of [`serve`](crate::serve) that records each call in the histograms of the node.
 //!
 //! A call is measured from its headers to the end of the reply's body, because the status of a
 //! call that did not fail at once is in the trailers. Calls between pods and health probes are
 //! left out: they would drown the others.
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 use std::time::Instant;
 
@@ -97,16 +98,23 @@ const METHODS: [&str; 63] = [
     "rations.v1.Rations/UpdateAlias",
 ];
 
-/// Records the calls that go through `S`; without a histogram it only passes them on.
+/// Records the calls that go through `S`, in each of the histograms; without one it only passes them
+/// on.
 #[derive(Clone, Debug)]
 pub(crate) struct CallTimes<S> {
     inner: S,
-    times: Option<Histogram<f64>>,
+    times: Arc<[Histogram<f64>]>,
 }
 
 impl<S> CallTimes<S> {
-    pub(crate) fn new(inner: S, times: Option<Histogram<f64>>) -> Self {
+    pub(crate) fn new(inner: S, times: Arc<[Histogram<f64>]>) -> Self {
         Self { inner, times }
+    }
+
+    /// The path of a call that may have to be recorded.
+    fn measured<'a>(&self, request: &'a http::Request<Body>) -> Option<&'a str> {
+        let wanted = !self.times.is_empty() && !request.headers().contains_key(FORWARDED);
+        wanted.then(|| request.uri().path())
     }
 }
 
@@ -126,10 +134,8 @@ where
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
         let running = self
-            .times
-            .as_ref()
-            .filter(|_| !request.headers().contains_key(FORWARDED))
-            .and_then(|times| Running::start(times, request.uri().path()));
+            .measured(&request)
+            .and_then(|path| Running::start(&self.times, path));
         let reply = self.inner.call(request);
         match running {
             None => Either::Left(reply),
@@ -144,7 +150,7 @@ where
 /// its deadline passed.
 #[derive(Debug)]
 struct Running {
-    times: Histogram<f64>,
+    times: Arc<[Histogram<f64>]>,
     method: &'static str,
     since: Instant,
     over: bool,
@@ -152,10 +158,10 @@ struct Running {
 
 impl Running {
     /// `None` if `path` is not of a service that clients call.
-    fn start(times: &Histogram<f64>, path: &str) -> Option<Self> {
+    fn start(times: &Arc<[Histogram<f64>]>, path: &str) -> Option<Self> {
         let method = method(path)?;
         Some(Self {
-            times: times.clone(),
+            times: Arc::clone(times),
             method,
             since: Instant::now(),
             over: false,
@@ -190,8 +196,10 @@ impl Running {
         ];
         // The last one is for failures only.
         let given = attributes.len() - usize::from(code == Code::Ok);
-        self.times
-            .record(self.since.elapsed().as_secs_f64(), &attributes[..given]);
+        let took = self.since.elapsed().as_secs_f64();
+        for times in self.times.iter() {
+            times.record(took, &attributes[..given]);
+        }
     }
 }
 
@@ -358,6 +366,7 @@ mod tests {
             .with_reader(PeriodicReader::builder(counts.clone()).build())
             .build();
         let times = provider.meter("test").f64_histogram("calls").build();
+        let times: Arc<[_]> = Arc::new([times]);
         let running = Running::start(&times, "/rations.v1.Data/Get").unwrap();
         let mut body = running
             .follow(http::Response::new(Body::new(Frames(frames.into()))))

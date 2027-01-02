@@ -10,6 +10,7 @@ use rations::db::Database;
 use rations_server::config::{ElectionMode, ServerConfig};
 use rations_server::memory::memory_limit;
 use rations_server::metrics::Metrics;
+use rations_server::scrape::ScrapePort;
 use rations_server::{
     follow_master, follow_table, join_cluster, join_saved_cluster, load, run_election, run_restore,
     run_sink, run_splits, s3_store, shutdown_master, shutdown_signal, stop_writes, Holder,
@@ -85,6 +86,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // First of all: a mistyped URL must not wait for the cluster to be found out.
     let metrics_exporter = config.metrics_exporter()?;
+    // So must a port that is in use. It answers 503 until the node is there.
+    let scrape_port = match config.metrics_address()? {
+        Some(address) => Some(ScrapePort::open(address).await?),
+        None => None,
+    };
     let elected = config.election == ElectionMode::Kubernetes;
     // The Kubernetes API and the namespace of this pod's cluster.
     let kubernetes = if elected || config.slot_table_name.is_some() {
@@ -313,12 +319,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sink = run_sink(Arc::clone(&node), Arc::clone(store), config.sink_config()?);
         tasks.spawn("S3 sink", sink);
     }
-    eprintln!("rations-server listening on {}", listener.local_addr()?);
-    // Before `serve`, which asks once whether calls are measured.
+    // Before `serve`, which asks once where calls are measured.
+    if let Some(port) = &scrape_port {
+        port.offer(&node);
+        eprintln!(
+            "rations-server: metrics for Prometheus at http://{}/metrics",
+            port.address()
+        );
+    }
     let metrics = metrics_exporter.map(|exporter| {
         let interval = std::time::Duration::from_secs(config.metrics_interval_secs);
         Metrics::start(&node, exporter, interval)
     });
+    eprintln!("rations-server listening on {}", listener.local_addr()?);
     // On SIGTERM, or when a background task is lost, a master first hands the lease over (T044), so
     // a replica takes over within a renew interval instead of a lease duration; then the server
     // stops. Without elections it only stops its writes.

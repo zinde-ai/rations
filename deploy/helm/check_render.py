@@ -74,6 +74,19 @@ def check_metrics(docs, service="rel", attributes="service.namespace=$(POD_NAMES
             expect(got == value, "%s: %s is %s" % (name, variable, got))
 
 
+def check_scrape(docs, port):
+    """The pods of every partition have the port and listen on it, also those that the controller makes."""
+    added = by_name(docs)[("ConfigMap", "rel-partition-template")]["data"]["statefulset"]
+    for sts in [*statefulsets(docs).values(), json.loads(added)]:
+        name = sts["metadata"]["name"]
+        ports = {p["name"]: p["containerPort"] for p in sts["spec"]["template"]["spec"]["containers"][0]["ports"]}
+        expect(ports == {"grpc": 50051, "metrics": int(port)}, "%s: ports %s" % (name, ports))
+        listen = env_of(sts).get("RATIONS_METRICS_LISTEN", {}).get("value")
+        expect(listen == "0.0.0.0:" + port, "%s: it listens on %s" % (name, listen))
+    for service in (d for d in docs if d["kind"] == "Service"):
+        expect([p["name"] for p in service["spec"]["ports"]] == ["grpc"], "a Service has the metrics port")
+
+
 HOOK = "helm.sh/hook"
 
 
@@ -355,6 +368,7 @@ def main():
         "disruption": check_disruption,
         "network_policy": check_network_policy,
         "same_sets": check_same_sets,
+        "scrape": check_scrape,
     }
     if scenario in checks:
         checks[scenario](docs, *sys.argv[2:])

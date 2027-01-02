@@ -142,8 +142,8 @@ tests:
             exp_annotations:
               summary: No metrics from partition 1 of ns/shop
               description: >-
-                No pod of partition 1 of ns/shop has sent metrics for 5 minutes: its pods are down, or what
-                they send does not arrive. This ends when a pod of the partition sends again, or one day
+                No pod of partition 1 of ns/shop has given metrics for 5 minutes: its pods are down, or
+                their metrics do not arrive. This ends when there are metrics of the partition again, or one day
                 after the last metric, also if the partition was uninstalled: silence it then.
                 See "Metrics" in docs/OPERATIONS.md.
       - alertname: RationsNoMetrics

@@ -900,13 +900,22 @@ themselves, and a pod that dies meanwhile loses nothing.
 - **The error text of a failed call** is at most 4,096 bytes as sent, in the percent-encoding of gRPC, where a byte that is not
   plain ASCII takes three. A longer one, such as one that repeats a very long name, loses its middle:
   ` [... cut ...] ` stands there, and the start and the end stay. Its code is that of the whole text.
-- **Metrics.** With `--metrics-otlp-endpoint` every pod sends OpenTelemetry metrics by OTLP over HTTP: its memory,
+- **Metrics.** With `--metrics-otlp-endpoint` every pod sends OpenTelemetry metrics by OTLP over HTTP, and with
+  `--metrics-listen` it answers `GET /metrics` on a port of its own, for a Prometheus that scrapes it. Both give the same
+  numbers under the same names, alone or together: its memory,
   the refusals of the memory guard, whether it leads, with a snapshot directory the time of its last snapshot and how
   many failed, and how long the calls of clients take. What only a master
   knows (generation, lag, slots, split, uploads, whether the partition is nearly full or frees memory) comes only from
-  the pod that leads. `deploy/alerts/rations.yaml` has alert rules for Prometheus. Without the flag nothing is
-  sent. A receiver that is away holds up neither the start nor a call, and a stop for at most 2 s. The names are in
-  `OPERATIONS.md`, "Metrics".
+  the pod that leads. `deploy/alerts/rations.yaml` has alert rules for Prometheus. Without the flags nothing is
+  sent and no port is opened. A receiver that is away holds up neither the start nor a call, and a stop for at most 2 s.
+  The names are in `OPERATIONS.md`, "Metrics".
+  - The port speaks plain HTTP without a login, in the text format 0.0.4. It is open before the snapshot is loaded and
+    answers 503 until the pod is about to serve. Another path gets 404, another method 405.
+  - An address that is not valid, is in use or has the port of `--listen` stops the start.
+  - Each connection has one request and ends after at most 10 s. A client that sends or reads nothing holds up neither
+    another scrape nor a call nor the stop.
+  - In the chart `metrics.scrapePort` sets the port (0, the default: none). The container port is called `metrics`, and
+    no Service names it. `job` and `instance` come from the scrape config, which `OPERATIONS.md` has.
 - **Size of an index.** `GetIndex` sums the two numbers of section 6 over the partitions. The master of
   each answers, so one copy counts and replicas do not. Both are 0, which means unknown when the index
   holds records, if a partition does not tell: its pod runs a version without them or cannot be asked.
@@ -1210,10 +1219,11 @@ themselves, and a pod that dies meanwhile loses nothing.
     PodDisruptionBudget per partition with `maxUnavailable: 1`, unless `podDisruptionBudget.enabled` is false. A new
     pod is ready only once it is in sync, so the next eviction waits for it. With `autoGrow` there is a budget for
     every partition up to `autoGrow.maxPartitions` in advance. With one replica there is none.
-  - **The NetworkPolicy is off by default.** With `networkPolicy.enabled` the data pods take connections only on the gRPC
+  - **The NetworkPolicy is off by default.** With `networkPolicy.enabled` the data pods take calls only on the gRPC
     port, and only from the data pods and the controller of the release and from the peers in
     `networkPolicy.allowFrom`. An empty list admits no client, and the notes of the chart say so. Outgoing calls
-    are not limited.
+    are not limited. The port of `metrics.scrapePort` is open only to the peers in `networkPolicy.allowMetricsFrom`,
+    who do not get the gRPC port by it. While that list is empty the port is closed, and the notes say so.
   - Turning either on or off restarts no pod.
 
 ## 9. Playground

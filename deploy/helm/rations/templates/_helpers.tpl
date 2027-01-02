@@ -60,6 +60,21 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- join ";" $groups -}}
 {{- end -}}
 
+{{/* The port for Prometheus; nothing if it is off: 0, empty, or not there, as after `--reuse-values` on a
+     release of an older chart. */}}
+{{- define "rations.scrapePort" -}}
+{{- $text := include "rations.text" (default dict .Values.metrics).scrapePort -}}
+{{- if not (has $text (list "" "0")) -}}
+{{- if or (not (regexMatch "^[1-9][0-9]{0,4}$" $text)) (gt (int $text) 65535) -}}
+{{- fail (printf "metrics.scrapePort must be a whole number from 1 to 65535 (0 turns it off), not %q" $text) -}}
+{{- end -}}
+{{- if eq (int $text) (int .Values.port) -}}
+{{- fail (printf "metrics.scrapePort must not be the port of gRPC (port: %s)" $text) -}}
+{{- end -}}
+{{- $text -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Below: the controller of autoGrow, and the Job that removes what it added. */}}
 
 {{/* The text that stands for the number of a partition; crates/rations-server/src/kube_partitions.rs has

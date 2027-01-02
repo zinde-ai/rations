@@ -2685,6 +2685,8 @@ dependencies = [
  "futures",
  "http",
  "http-body",
+ "hyper",
+ "hyper-util",
  "k8s-openapi",
  "kube",
  "object_store",

@@ -38,6 +38,7 @@ spec:
 {{- $p := index . 1 -}}
 {{- $layout := index . 2 -}}
 {{- $name := include "rations.partitionName" (list $root $p) -}}
+{{- $scrapePort := include "rations.scrapePort" $root -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -103,6 +104,10 @@ spec:
           ports:
             - name: grpc
               containerPort: {{ int $root.Values.port }}
+            {{- with $scrapePort }}
+            - name: metrics
+              containerPort: {{ . }}
+            {{- end }}
           env:
             # The next two are used by the $(...) references below, so they come first.
             - name: POD_NAME
@@ -272,6 +277,10 @@ spec:
               value: service.namespace=$(POD_NAMESPACE)
             {{- end }}
             {{- end }}
+            {{- end }}
+            {{- with $scrapePort }}
+            - name: RATIONS_METRICS_LISTEN
+              value: {{ printf "0.0.0.0:%s" . | quote }}
             {{- end }}
             {{- with $root.Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
