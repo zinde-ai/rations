@@ -1126,19 +1126,24 @@ What happens when a master pod dies (chart defaults: lease 2 s, renewed every 0.
    over: that takes another pod that was in sync.
 4. The replacement pod does a full sync (or resumes from its local snapshot).
 5. Routing pods find the new master by trying the partition's pods and retry once after
-   `forwardRetryMs`. For clients that retry on `UNAVAILABLE`, writes see only a pause.
+   `forwardRetryMs`. The Rust and Go clients keep trying for at least 4 seconds by default, so writes that are safe
+   to repeat, such as setting a hash, only take longer. Writes that would count twice, such as an increment, can
+   still fail with `UNAVAILABLE`, because they are never sent again once they may have left.
 
 Plan for `leaseDurationMs` plus `leaseRenewMs` (the time until the last renewal is seen) and a moment for the takeover:
 under 3 s with the defaults, also if the master is frozen or its node is gone. This is for calls that reach a living pod.
 An app whose own connection goes to the failed pod may need longer to notice. Measured times for a master that is
 killed, deleted, drained or frozen: [Benchmarks](BENCHMARKS.md#failover).
 
+If no master leads for longer, apps get the error of a write after up to 10 seconds, the time limit of a call. An app that
+wants it sooner sets fewer tries ([Clients](CLIENTS.md#connecting-from-a-pod)).
+
 **The times of the lease.** A short lease brings writes back sooner, and a long one bears a longer absence of the
 Kubernetes API:
 
 - With the defaults writes pause when the API is away for more than about 1.5 s, and come back once it answers. If
   your API is often slow, go back to a lease of 10 s renewed every 2 s. Writes are then away for up to about 12 s after a
-  crash. Do the same if you use the deprecated S3 sink and your API is often slow: an empty pod may restore from S3,
+  crash, longer than the clients try by default, so writes fail meanwhile. Do the same if you use the deprecated S3 sink and your API is often slow: an empty pod may restore from S3,
   without the last writes, twice `leaseDurationMs` after the last renewal.
 
   ```sh

@@ -18,8 +18,8 @@
 // # Retries
 //
 // A call that failed with UNAVAILABLE (the pod went away, or the partition is failing over) is
-// tried again, on another pod when there is one, up to [WithMaxAttempts] times with growing
-// waits, but only when trying again is safe:
+// tried again, on another pod when there is one, with growing waits and at most [WithMaxAttempts]
+// tries, but only when trying again is safe:
 //
 //   - A read, and a write that gives the same result when done twice (HashSet,
 //     HashSetMany, HashRemove, Delete, Expire, SuggestAdd without incr, ...), is retried.
@@ -31,7 +31,12 @@
 //
 // One deadline covers the whole call, retries included ([WithTimeout], or that of the context).
 // When it passes, or when the server answers DEADLINE_EXCEEDED, the call fails with that code and
-// nothing is tried again.
+// nothing is tried again. The text then says why the try before failed.
+//
+// By default a call is tried for at least 4 seconds, longer than a failover takes, so the calls that are
+// retried only take longer while a master is replaced. The writes that would count twice can still fail
+// then. If the cluster stays down, the error comes after up to 10 seconds. An app that wants it sooner
+// sets fewer tries with [WithMaxAttempts].
 //
 // Rations is a cache: after UNAVAILABLE the caller can check what it needs and reload it from
 // its own source of truth.
@@ -91,10 +96,6 @@ func New(ctx context.Context, target string, opts ...Option) (*Client, error) {
 	if target == "" {
 		return nil, errors.New("rations client: empty target")
 	}
-	serviceConfig, err := cfg.serviceConfig()
-	if err != nil {
-		return nil, err
-	}
 	dialOptions := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultServiceConfig(serviceConfig),
@@ -106,13 +107,11 @@ func New(ctx context.Context, target string, opts ...Option) (*Client, error) {
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallRecvMsgSize(cfg.maxMessageBytes),
 			grpc.MaxCallSendMsgSize(cfg.maxMessageBytes),
-			// gRPC tries again only what it kept, 256 KiB by default: keep every request that may
-			// be sent, with room for its header.
+			// gRPC sends a request that no pod took to another one only if it kept it, 256 KiB by
+			// default: keep every request that may be sent, with room for its header.
 			grpc.MaxRetryRPCBufferSize(
 				min(cfg.maxMessageBytes, math.MaxInt-retryHeaderBytes)+retryHeaderBytes),
 		),
-		grpc.WithChainUnaryInterceptor(cfg.retry),
-		grpc.WithStatsHandler(countTries{}),
 		grpc.WithConnectParams(grpc.ConnectParams{
 			Backoff: backoffConfig(cfg),
 			// A pod that is down is tried again soon; pods come back fast in Kubernetes.
@@ -120,6 +119,8 @@ func New(ctx context.Context, target string, opts ...Option) (*Client, error) {
 		}),
 	}
 	dialOptions = append(dialOptions, cfg.dialOptions...)
+	// After the interceptors of the app, so that they run once for each call and not for each try.
+	dialOptions = append(dialOptions, grpc.WithChainUnaryInterceptor(cfg.retry))
 	if polled, ok := pollTarget(target); ok {
 		target = polled
 		dialOptions = append(dialOptions,

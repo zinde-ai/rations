@@ -180,10 +180,23 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   wait 3 s for the answer. Without it a read waited for a pod whose node is gone until the client's deadline.
   Shorter times would cut off a pod that is only busy. A pod lost that way holds up later reads for at most
   0.5 s. A write to it fails and is not sent again, because it may have been applied.
-- **Decided (picked by Claude, 2027-01-01):** both clients keep their rule of up to four tries within one
-  deadline. The tests show that one retry is enough when a pod dies, and the others help when several pods
-  restart together. gRPC for Go does not try a call again once its answer has begun, so the Go client does that
-  itself, within the same four tries.
+- **Decided (picked by Claude, 2027-01-02):** both clients make up to 20 tries by default, with a first wait of
+  50 ms that doubles up to 500 ms. The waits add up to between about 4.1 s and 8.25 s, because each is shortened by up
+  to half at random. That outlasts a failover of under 3 s and normally still ends before the limit of 10 s. The cost:
+  if the cluster stays down, an app gets the error after up to 10 s.
+- **Decided (picked by Claude, 2027-01-02):** the number of tries stays the setting, and there is no option for a
+  retry time. Both clients have this setting, and the time limit of the call bounds the total.
+- **Decided (picked by Claude, 2027-01-02):** when the deadline passes during the tries, the text of
+  `DEADLINE_EXCEEDED` also says why the last failed try failed. With slow tries a long outage ends in this code and not in
+  `UNAVAILABLE`, and the app can still see the cause.
+- **Decided (picked by Claude, 2027-01-02):** the Go client makes every try itself and gives gRPC no retry policy.
+  gRPC for Go makes at most 5 tries, does not try a call again once its answer has begun, and does not say why the last
+  try failed when the time is over. `WithMaxAttempts` takes up to 100, which only guards against a typing mistake.
+- **Decided (picked by Claude, 2027-01-02):** an interceptor that an app gives the Go client runs once for each call, not
+  for each try. With up to 20 tries it would otherwise count one call many times.
+- **Decided (picked by Claude, 2027-01-02):** the failover test of the Go client brings a master back on the same address
+  instead of electing one. The server elects only through Kubernetes, and the Go tests run plain processes. The
+  client sees the same: `UNAVAILABLE` for about 3 s, then a master.
 - **Decided (picked by Claude, 2027-01-01):** a replica that answers for the master checks the slots like every
   pod, and a read whose slots are in doubt fails with `UNAVAILABLE`. A missing answer can be tried again; a
   search that finds a record twice or not at all looks right and is wrong.

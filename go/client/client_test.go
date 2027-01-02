@@ -580,7 +580,7 @@ func TestOptionsAreChecked(t *testing.T) {
 	ctx := context.Background()
 	for name, opt := range map[string]client.Option{
 		"zero attempts": client.WithMaxAttempts(0),
-		"six attempts":  client.WithMaxAttempts(6),
+		"101 attempts":  client.WithMaxAttempts(101),
 		"bad backoff":   client.WithBackoff(time.Second, time.Millisecond),
 		"no size":       client.WithMaxMessageBytes(0),
 	} {
@@ -846,7 +846,8 @@ func TestRetryRule(t *testing.T) {
 	}
 	for _, server := range servers {
 		target, requests := startFailing(t, server.answer)
-		c := connect(t, target, client.WithTimeout(server.timeout), client.WithBackoff(5*time.Millisecond, 20*time.Millisecond))
+		c := connect(t, target, client.WithTimeout(server.timeout), client.WithMaxAttempts(4),
+			client.WithBackoff(5*time.Millisecond, 20*time.Millisecond))
 		for _, call := range calls {
 			want := int32(1)
 			if server.code == codes.Unavailable {
@@ -864,15 +865,15 @@ func TestRetryRule(t *testing.T) {
 	}
 }
 
-// TestBigWritesAreRetried: gRPC tries again only a request it kept whole, by default at most 256 KiB,
-// so writes above that show that the client keeps them, and that it keeps none that would count twice.
+// TestBigWritesAreRetried: writes above the 256 KiB that gRPC keeps by default are tried again like small
+// ones, and those that would count twice are not.
 func TestBigWritesAreRetried(t *testing.T) {
 	ctx := context.Background()
 	big := bytes.Repeat([]byte("x"), 1<<20)
 	target, requests := startFailing(t, func(context.Context) error {
 		return status.Error(codes.Unavailable, "failing over")
 	})
-	c := connect(t, target, client.WithBackoff(5*time.Millisecond, 20*time.Millisecond))
+	c := connect(t, target, client.WithMaxAttempts(4), client.WithBackoff(5*time.Millisecond, 20*time.Millisecond))
 	for _, call := range []struct {
 		name  string
 		call  func() error
