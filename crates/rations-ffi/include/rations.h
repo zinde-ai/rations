@@ -110,7 +110,7 @@ void rations_engine_free(RationsEngine *engine);
  *
  * A DEFINITION (create_index):
  *   name: string; n x prefix: string; filter: string (empty: none); opt default score: f64;
- *   language: string (empty: the default); n x storage option: u8 (0 max text fields,
+ *   language: string (empty: english), the analyzer of text fields that name none; n x storage option: u8 (0 max text fields,
  *   1 no offsets, 2 no highlight data, 3 no fields, 4 no frequencies); n x field definition;
  *   n x custom analyzer (name: string; analyzer definition), which text fields use by name;
  *   priority: i64 (0: none; one that does not fit in 32 bits is an error). Where several indexes can

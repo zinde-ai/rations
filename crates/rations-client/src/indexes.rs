@@ -124,7 +124,8 @@ impl IndexField {
 
     /// The analyzer of a text field: a built-in one (`english`, `standard`, `keyword` or another
     /// language, such as `spanish` or `chinese`) or a custom analyzer of the index
-    /// ([`IndexDefinition::analyzer`]). Without it a field is `english`, or `standard` with
+    /// ([`IndexDefinition::analyzer`]). Without it a field has the analyzer of the
+    /// [language of the index](IndexDefinition::language), or `standard` with
     /// [`no_stem`](Self::no_stem); the two cannot be given together.
     #[must_use]
     pub fn analyzer(mut self, name: &str) -> IndexField {
@@ -205,8 +206,10 @@ impl IndexDefinition {
         self
     }
 
-    /// The language of the index's stems: `english` is the only one. The languages that the text of
-    /// a field is written in are [`IndexField::languages`].
+    /// The language of the index, `english` without one: the built-in analyzer, such as `spanish`, of
+    /// each text field that has no [`analyzer`](IndexField::analyzer),
+    /// [`no_stem`](IndexField::no_stem) or [`languages`](IndexField::languages), also of a field that
+    /// is added later. The server refuses a name that is no language.
     #[must_use]
     pub fn language(mut self, language: &str) -> IndexDefinition {
         self.0.language = language.to_owned();

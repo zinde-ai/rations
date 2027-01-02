@@ -1280,8 +1280,9 @@ message IndexField {
   optional double weight = 12;
   bool with_suffix_trie = 13;
   // The analyzer of a text field: a built-in one (`english`, `standard`, `keyword` or another
-  // language, such as `spanish` or `chinese`) or one of the `analyzers` of the index. Absent: `english`, or
-  // `standard` with `no_stem`; the two cannot be given together. GetIndex shows it if it was given.
+  // language, such as `spanish` or `chinese`) or one of the `analyzers` of the index. Absent: that of the
+  // `language` of the index (`english` if it has none), or `standard` with `no_stem`; the two cannot be given
+  // together. GetIndex shows it if it was given or came from a `language` other than english.
   optional string analyzer = 14;
   // The languages of a text field, at most 64. Each is a version of the field: a text field of its
   // own that reads the hash field `name.code`. The hash field `name` is then not indexed.
@@ -1436,8 +1437,10 @@ message CreateIndexRequest {
   string filter = 3;
   // The default score of a document, from 0 to 1; absent means 1.
   optional double default_score = 4;
-  // The language of the stems of the index; empty means english, the only language accepted. The
-  // `languages` of a field name the languages its text is written in.
+  // The language of the index: the built-in analyzer, such as `spanish`, of each text field that has no
+  // `analyzer`, `no_stem` or `languages`, also of a field that is added later. Empty means english. Any case is
+  // read; `standard`, `keyword` and a custom analyzer are refused. Use another language than english only when
+  // every pod runs a version that knows this: an older pod cannot read the index.
   string language = 5;
   repeated IndexStorageOption storage_options = 6;
   repeated IndexField fields = 7;

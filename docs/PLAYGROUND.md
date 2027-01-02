@@ -194,7 +194,8 @@ When the server refuses a call, its error text is shown as it is and what you ty
   (`articles`, `logs`, `people`), which only fills in the name, the prefix and the fields: change what you want. A name
   or prefix you typed stays, and fields you changed are replaced only after a question. The prefix follows the name
   until you type one; several go one per line, and none means every hash. A filter is optional. So is the **Priority**, a whole number: of several indexes that can answer
-  a call by key prefix, the one with the highest does (blank is 0, and it cannot be changed later). **Rows** is the number
+  a call by key prefix, the one with the highest does (blank is 0, and it cannot be changed later). **Language** is the analyzer of every text field that names none
+  (`english` unless you choose another), also of one added later. **Rows** is the number
   of sample rows (0 to 5,000,000) and **Seed** picks them; the first five show as you type. With several prefixes you
   choose the one the rows go to, and for an index over every key you type one.
   **Create dataset** makes the index, writes the rows with a progress bar, and chooses the dataset; before that nothing

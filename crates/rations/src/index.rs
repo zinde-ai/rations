@@ -298,6 +298,10 @@ pub struct IndexDef {
     pub priority: i32,
     /// Its synonym groups; none in a new index.
     pub synonyms: Synonyms,
+    /// The language of its texts, in lower case, if it is not English: the built-in analyzer that
+    /// each text field without one of its own gets when it joins the index
+    /// ([`IndexDefinition::language`](crate::engine::IndexDefinition::language)).
+    pub language: Option<String>,
     /// What its analyzers can use: that of the database it was read from
     /// ([`with_features`](IndexDef::with_features)). It is no part of the definition.
     #[doc(hidden)]
@@ -317,6 +321,7 @@ impl PartialEq for IndexDef {
             attributes,
             priority,
             synonyms,
+            language,
             features: _,
         } = self;
         *name == other.name
@@ -328,6 +333,7 @@ impl PartialEq for IndexDef {
             && *attributes == other.attributes
             && *priority == other.priority
             && *synonyms == other.synonyms
+            && *language == other.language
     }
 }
 
@@ -492,7 +498,8 @@ impl IndexDef {
             .try_for_each(|definition| features.check(&definition))
     }
 
-    /// The analyzers of the index and those its fields name.
+    /// The analyzers of the index, those its fields name and that of its language, which a field may
+    /// get later.
     pub(crate) fn used_analyzers(&self) -> impl Iterator<Item = AnalyzerDef> + '_ {
         let of_fields = self.attributes.iter().filter_map(|a| {
             let name = a.analyzer.as_deref()?;
@@ -501,7 +508,25 @@ impl IndexDef {
             (!own).then(|| Analyzer::known(name))?
         });
         let own = self.analyzers.iter().map(|(_, own)| own.clone());
-        own.chain(of_fields.map(|builtin| builtin.definition()))
+        let of_language = self.language.as_deref().and_then(Analyzer::known);
+        own.chain(of_fields.chain(of_language).map(|a| a.definition()))
+    }
+
+    /// The fields `added` as this index takes them: in an index with a language, each text field that
+    /// is indexed and does not say how it is analyzed gets the analyzer of that language.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn in_its_language(&self, added: &[Attribute]) -> Vec<Attribute> {
+        let mut added = added.to_vec();
+        if let Some(language) = &self.language {
+            // Only an indexed text field is matched by words. The version of a field with languages
+            // names its analyzer.
+            let plain = |a: &&mut Attribute| a.words && !a.nostem && a.analyzer.is_none();
+            for field in added.iter_mut().filter(plain) {
+                field.analyzer = Some(language.clone());
+            }
+        }
+        added
     }
 
     /// [`check_analyzers`](IndexDef::check_analyzers) for an index that exists and is altered: it
@@ -535,13 +560,19 @@ impl IndexDef {
         Some(over_the_limit(field, count))
     }
 
-    /// The checks of [`check_analyzers`](IndexDef::check_analyzers) but the number of languages,
-    /// with `check_name` for the name and `check` for the definition of each custom analyzer.
+    /// The checks of [`check_analyzers`](IndexDef::check_analyzers) but the number of languages of a
+    /// field, with `check_name` for the name and `check` for the definition of each custom analyzer.
     fn check_analyzers_with(
         &self,
         check_name: fn(&str) -> Result<()>,
         check: fn(&AnalyzerDef) -> Result<()>,
     ) -> Result<()> {
+        if let Some(language) = &self.language {
+            // English is kept as no language.
+            if !is_index_language(language) || language == ENGLISH {
+                return Err(no_index_language(language));
+            }
+        }
         let mut names = HashSet::with_capacity(self.analyzers.len());
         for (name, definition) in &self.analyzers {
             if name.is_empty() {
@@ -760,6 +791,22 @@ pub(crate) fn no_language_in(def: &IndexDef, code: &str) -> Error {
     })
 }
 
+/// The language of an index that names none.
+const ENGLISH: &str = "english";
+
+/// Whether an index may have the language `name`, in lower case: the name of a built-in analyzer that
+/// is a language, also of one that this build lacks.
+fn is_index_language(name: &str) -> bool {
+    matches!(
+        Analyzer::known(name),
+        Some(Analyzer::Stemmed(_) | Analyzer::Dictionary(_))
+    )
+}
+
+fn no_index_language(name: &str) -> Error {
+    not_supported(&format!("the language {name}"))
+}
+
 /// The most languages one field may have. A query that names the field looks in all of them.
 const MAX_LANGUAGES: usize = 64;
 
@@ -863,6 +910,10 @@ fn part_str(blob: &[u8]) -> Option<(&str, &[u8])> {
 /// The part before the synonym groups in a stored definition.
 const SYNONYMS: &str = "SYNONYMS";
 
+/// The part before the language of the index in a stored definition, and the word before it in the
+/// words of one.
+const LANGUAGE: &str = "LANGUAGE";
+
 pub(crate) fn encode_group(name: &str, words: &[String]) -> Vec<u8> {
     let mut out = Vec::new();
     put_part(&mut out, name);
@@ -950,10 +1001,12 @@ pub fn encode(def: &IndexDef) -> Vec<u8> {
     }
     // Since T151: the default score, only when it is not 1, so a definition without the option
     // keeps its older bytes (and an older node can still read it).
-    // The priority comes last, after every other part, also only when it is not 0.
-    // The synonym groups follow the priority, which is then written also when it is 0.
+    // The priority comes after all of these parts, also only when it is not 0.
+    // The language and then the synonym groups follow the priority, which is then written also when
+    // it is 0. A pod that does not know the language refuses the definition.
     let synonyms = def.synonyms.entries();
-    let analyzers = !def.analyzers.is_empty() || def.priority != 0 || !synonyms.is_empty();
+    let priority = def.priority != 0 || def.language.is_some() || !synonyms.is_empty();
+    let analyzers = !def.analyzers.is_empty() || priority;
     if def.default_score != 1.0 || def.options != 0 || def.filter.is_some() || analyzers {
         put_part(&mut out, &def.default_score.to_bits().to_string());
     }
@@ -973,8 +1026,12 @@ pub fn encode(def: &IndexDef) -> Vec<u8> {
             put_part(&mut out, &word);
         }
     }
-    if def.priority != 0 || !synonyms.is_empty() {
+    if priority {
         put_part(&mut out, &def.priority.to_string());
+    }
+    if let Some(language) = &def.language {
+        put_part(&mut out, LANGUAGE);
+        put_part(&mut out, language);
     }
     if !synonyms.is_empty() {
         put_part(&mut out, SYNONYMS);
@@ -1142,6 +1199,7 @@ fn decode_parts(name: &str, blob: &[u8], previous: Option<&Synonyms>) -> Option<
     let mut analyzers = Vec::new();
     let mut priority = 0;
     let mut synonyms = Synonyms::default();
+    let mut language = None;
     if !rest.is_empty() {
         let found = read_analyzer_parts(|what| {
             let (part, next) = take_part(rest).ok_or_else(|| syntax(what))?;
@@ -1155,10 +1213,15 @@ fn decode_parts(name: &str, blob: &[u8], previous: Option<&Synonyms>) -> Option<
                 return None;
             }
         } else {
-            let (given, next) = part_str(rest)?;
+            let (given, mut next) = part_str(rest)?;
             priority = given.parse().ok()?;
+            if let Some((LANGUAGE, after)) = part_str(next) {
+                let (name, after) = take_part(after)?;
+                language = Some(name);
+                next = after;
+            }
             if next.is_empty() {
-                if priority == 0 {
+                if priority == 0 && language.is_none() {
                     return None;
                 }
             } else {
@@ -1181,6 +1244,7 @@ fn decode_parts(name: &str, blob: &[u8], previous: Option<&Synonyms>) -> Option<
         filter,
         priority,
         synonyms,
+        language,
         features: Features::default(),
     })
 }
@@ -1390,6 +1454,7 @@ pub(crate) fn parse_create(args: &[Vec<u8>]) -> Result<IndexDef> {
     let mut default_score = 1.0;
     let mut options = 0u8;
     let mut priority = 0;
+    let mut language = None;
     let mut filters = Vec::new();
     let mut analyzers: Option<Vec<(String, AnalyzerDef)>> = None;
     let mut i = 2;
@@ -1474,8 +1539,7 @@ pub(crate) fn parse_create(args: &[Vec<u8>]) -> Result<IndexDef> {
                 i += 1;
             }
             "SCHEMA" => {
-                let mut attributes = parse_schema(&args[i + 1..])?;
-                attributes.shrink_to_fit();
+                let attributes = parse_schema(&args[i + 1..])?;
                 let mut filter = None;
                 for source in filters {
                     filter = Some(HashFilter::of_index(source, &attributes)?);
@@ -1484,7 +1548,7 @@ pub(crate) fn parse_create(args: &[Vec<u8>]) -> Result<IndexDef> {
                 if prefixes.is_empty() {
                     prefixes.push(String::new());
                 }
-                let def = IndexDef {
+                let mut def = IndexDef {
                     name,
                     prefixes,
                     attributes,
@@ -1494,17 +1558,21 @@ pub(crate) fn parse_create(args: &[Vec<u8>]) -> Result<IndexDef> {
                     analyzers: analyzers.unwrap_or_default(),
                     priority,
                     synonyms: Synonyms::default(),
+                    language,
                     features: Features::default(),
                 };
+                def.attributes = def.in_its_language(&def.attributes);
                 def.check_analyzers()?;
                 return Ok(def);
             }
-            // English is the one language there is (T164): its stemmer, and Redis's default.
-            "LANGUAGE" => {
+            // The analyzer of the text fields that name none; the last one given wins.
+            LANGUAGE => {
                 let value = args.get(i + 1).map(text).unwrap_or_default();
-                if !value.eq_ignore_ascii_case("english") {
-                    return Err(not_supported(&format!("the language {value}")));
+                let name = value.to_ascii_lowercase();
+                if !is_index_language(&name) {
+                    return Err(no_index_language(&value));
                 }
+                language = (name != ENGLISH).then_some(name);
                 i += 2;
             }
             other if UNSUPPORTED_OPTIONS.contains(&other) => {
@@ -1882,6 +1950,36 @@ mod tests {
         parse_create(&args(line)).unwrap_or_else(|e| panic!("{line}: {e:?}"))
     }
 
+    /// Only another language than English is in the bytes, and nothing else is read as one.
+    #[test]
+    fn a_language_is_stored_when_it_is_not_english() {
+        let plain = encode(&def("FT.CREATE x SCHEMA a TEXT b TAG"));
+        let english = encode(&def("FT.CREATE x LANGUAGE English SCHEMA a TEXT b TAG"));
+        assert_eq!(english, plain);
+
+        let spanish = def("FT.CREATE x LANGUAGE Spanish SCHEMA b TAG");
+        assert_eq!(spanish.language.as_deref(), Some("spanish"));
+        let bytes = encode(&spanish);
+        assert_eq!(decode("x", &bytes), Some(spanish.clone()));
+
+        let parts = |parts: &[&str]| {
+            let mut out = bytes.clone();
+            parts.iter().for_each(|part| put_part(&mut out, part));
+            out
+        };
+        for more in [&["LANGUAGE", "french"][..], &["LANGUAGE"], &["OTHER"]] {
+            assert_eq!(decode("x", &parts(more)), None, "{more:?}");
+        }
+        for language in ["english", "Spanish", "standard", "klingon", ""] {
+            let given = IndexDef {
+                language: Some(language.to_owned()),
+                ..spanish.clone()
+            };
+            assert!(given.check_analyzers().is_err(), "{language}");
+            assert_eq!(decode("x", &encode(&given)), None, "{language}");
+        }
+    }
+
     #[test]
     fn synonym_groups_round_trip_and_damage_is_seen() {
         let plain = def("FT.CREATE x SCHEMA a TEXT");
@@ -2164,7 +2262,7 @@ mod tests {
         );
         for unsupported in [
             "FT.CREATE x ON JSON SCHEMA f TAG",
-            "FT.CREATE x LANGUAGE german SCHEMA f TAG",
+            "FT.CREATE x LANGUAGE klingon SCHEMA f TAG",
             "FT.CREATE x LANGUAGE_FIELD l SCHEMA f TAG",
             "FT.CREATE x STOPWORDS 0 SCHEMA f TAG",
             "FT.CREATE x SCHEMA f GEO",

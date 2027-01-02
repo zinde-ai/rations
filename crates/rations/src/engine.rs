@@ -2210,7 +2210,7 @@ mod tests {
                 .default_score(2.0)
                 .field(IndexField::tag("t")),
             IndexDefinition::new("x")
-                .language("french")
+                .language("klingon")
                 .field(IndexField::tag("t")),
             IndexDefinition::new("x")
                 .filter("@n >")

@@ -5,7 +5,7 @@
 //!
 //! ```json
 //! { "name": "articles", "prefixes": ["article:"], "filter": "@price > 0", "default_score": 1.0,
-//!   "priority": 0,
+//!   "priority": 0, "language": "english",
 //!   "fields": [ {"name": "title", "type": "text", "weight": 2.0},
 //!               {"name": "tags", "type": "tag", "separator": ","},
 //!               {"name": "price", "type": "numeric", "sortable": true},
@@ -20,7 +20,8 @@
 //!
 //! Only `name` is required. `prefixes` empty means every hash, `filter` empty means no filter and
 //! a missing `default_score` means 1. Of several indexes that can answer a call by key prefix, the one with
-//! the highest `priority` does (a 32-bit whole number, 0 when missing). `storage_options` and `language` are not exposed. It answers
+//! the highest `priority` does (a 32-bit whole number, 0 when missing). `language` is the analyzer of the
+//! text fields that name none (`english` when missing). `storage_options` is not exposed. It answers
 //! `201 {"name": ...}`. A field without `type`, or with another type than `text`, `tag` or
 //! `numeric`, is a 400 from the playground before any call; so is an unknown name in a field, and
 //! so is an index named `.` or `..` (a browser resolves those path segments away).
@@ -208,6 +209,8 @@ pub struct CreateBody {
     pub default_score: Option<f64>,
     /// Which of several indexes answers a call by key prefix: the highest; absent means 0.
     pub priority: i32,
+    /// The language of the text fields that name no analyzer; empty means english.
+    pub language: String,
     /// The schema.
     #[serde(deserialize_with = "super::objects")]
     pub fields: Vec<FieldJson>,
@@ -298,7 +301,7 @@ async fn create(
             prefixes: body.prefixes,
             filter: body.filter,
             default_score: body.default_score,
-            language: String::new(),
+            language: body.language,
             storage_options: Vec::new(),
             fields,
             analyzers: body.analyzers.into_iter().map(Into::into).collect(),

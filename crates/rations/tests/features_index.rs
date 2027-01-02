@@ -367,17 +367,21 @@ fn filter_keeps_a_failing_hash_plain_until_it_starts_to_pass() {
 }
 
 #[test]
-fn language_english_is_accepted_and_the_rest_is_refused_by_name() {
-    definition(
+fn a_language_is_accepted_and_an_unknown_one_is_refused_by_name() {
+    let index = |language: &str| {
         IndexDefinition::new("a")
-            .language("english")
-            .field(IndexField::text("t")),
+            .language(language)
+            .field(IndexField::text("t"))
+    };
+    for language in ["english", "german"] {
+        let def = definition(index(language));
+        assert_eq!(def.attributes[0].analyzer_name(), Some(language));
+    }
+    let error = engine().create_index(&index("klingon")).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the language klingon is not supported by Rations"
     );
-    let german = IndexDefinition::new("a")
-        .language("german")
-        .field(IndexField::text("t"));
-    let error = engine().create_index(&german).unwrap_err().to_string();
-    assert!(error.to_lowercase().contains("language"), "{error}");
 }
 
 #[test]

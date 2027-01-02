@@ -290,6 +290,7 @@ function datasetsClear() {
   for (const what of Object.keys(datasetsPage.own)) datasetsPage.own[what] = false;
   $("ds-new-filter").value = "";
   $("ds-new-priority").value = "";
+  $("ds-new-language").value = "english";
   datasetsFill("");
 }
 
@@ -441,7 +442,7 @@ function datasetsForm() {
   if (problem) return null;
   const filter = $("ds-new-filter").value.trim();
   return {
-    index: { name, prefixes, fields: made.fields, ...(own.analyzers.length ? { analyzers: own.analyzers } : {}), ...(filter ? { filter } : {}), ...(priority ? { priority } : {}) },
+    index: { name, prefixes, language: $("ds-new-language").value, fields: made.fields, ...(own.analyzers.length ? { analyzers: own.analyzers } : {}), ...(filter ? { filter } : {}), ...(priority ? { priority } : {}) },
     rows: data ? importNew.body(prefix) : count ? { index: name, prefix, count, seed } : null,
   };
 }
@@ -543,7 +544,10 @@ function datasetsNewCard() {
           el("span", { class: "hint sl-note" }, "Only documents that match are indexed.")),
         el("label", {}, "Priority (optional)",
           el("input", { type: "number", id: "ds-new-priority", placeholder: "0", step: "1", inputmode: "numeric", "aria-describedby": "ds-new-problem" }),
-          el("span", { class: "hint sl-note" }, "When several indexes on the prefix can answer a search, “Choose automatically” takes the highest. It cannot be changed later."))),
+          el("span", { class: "hint sl-note" }, "When several indexes on the prefix can answer a search, “Choose automatically” takes the highest. It cannot be changed later.")),
+        el("label", {}, "Language",
+          el("select", { id: "ds-new-language" }, ANALYZER_LANGUAGES.map((name) => el("option", { value: name, selected: name === "english" }, name))),
+          el("span", { class: "hint sl-note" }, "The analyzer of every text field that names none, also of one added later. It cannot be changed later."))),
       el("p", { class: "hint", id: "ds-new-note", role: "status", hidden: true }),
       el("h4", { class: "sl-sub" }, "Fields"),
       el("p", { class: "hint", id: "ds-new-names-problem", role: "status", hidden: true }),

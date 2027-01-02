@@ -29,6 +29,9 @@ const ANALYZER_BUILTINS = [
   "korean",
 ];
 
+/** The languages an index can have: the analyzers that are made for one. */
+const ANALYZER_LANGUAGES = ANALYZER_BUILTINS.filter((name) => name !== "standard" && name !== "keyword");
+
 /** The tokenizers: the name the server takes, plain words, the inputs each needs (`ANALYZER_PARTS`) and what it does. */
 const ANALYZER_TOKENIZERS = [
   { kind: "standard", label: "words", parts: [], hint: "Cuts the text at white space and punctuation." },

@@ -580,6 +580,7 @@ fn altered(defs: &[IndexDef], name: &str, added: &[Attribute]) -> Result<IndexDe
         .find(|d| d.name == name)
         .cloned()
         .ok_or_else(|| syntax("Unknown index name"))?;
+    let added = def.in_its_language(added);
     for (i, a) in added.iter().enumerate() {
         // The versions of one added field share its name.
         let twice = added[..i]
@@ -591,7 +592,7 @@ fn altered(defs: &[IndexDef], name: &str, added: &[Attribute]) -> Result<IndexDe
             return Err(syntax(format!("Duplicate field in schema - {shown}")));
         }
     }
-    def.attributes.extend_from_slice(added);
+    def.attributes.extend(added);
     // A new field may name a custom analyzer the index defines.
     def.check_altered()?;
     Ok(def)
