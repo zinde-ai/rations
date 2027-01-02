@@ -605,6 +605,7 @@ async fn a_master_refuses_streams_and_reports_of_another_term() {
                 data_term: term,
                 epoch: 0,
                 entries_between_shards: false,
+                snapshot_reflects_lsn: 0,
             })
             .await
             .unwrap_err();

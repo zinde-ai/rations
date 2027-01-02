@@ -56,3 +56,7 @@ harness = false
 [[bench]]
 name = "engine"
 harness = false
+
+[[bench]]
+name = "open_snapshot"
+harness = false

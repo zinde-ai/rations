@@ -1889,6 +1889,13 @@ message ReplicationRequest {
   // tail holds only those after the last shard. Without it (a replica of an older version) every
   // entry since the start of the snapshot is in the tail, as an older master sends them anyway.
   bool entries_between_shards = 6;
+  // The newest LSN that the replica's data reflects, if the only reason for full_sync is that it
+  // started from a snapshot written under writes, which reflects entries past from_lsn, and its data
+  // is of another term. The master may then send the entries from from_lsn on in spite of full_sync:
+  // if epoch is its own, data_term is the term it took over from, and it took over every entry before
+  // from_lsn and up to this LSN. 0 in every other case. A master of an older version ignores it and
+  // sends a full sync.
+  uint64 snapshot_reflects_lsn = 7;
 }
 
 message ReplicationMessage {

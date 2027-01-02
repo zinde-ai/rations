@@ -354,7 +354,8 @@ impl Collection {
 
     /// Logs a record written with `fields` and `expires_at`, if the log is on.
     fn log_put(&self, key: &str, fields: &[(&str, &[u8])], expires_at: Option<u64>) -> Option<u64> {
-        let link = self.inner.log.as_ref()?;
+        // Once it is off nothing is logged, so nothing need be encoded.
+        let link = self.inner.log.as_ref().filter(|link| link.is_live())?;
         let fields = fields.iter().map(|&(name, value)| {
             let id = self.inner.names.get(name);
             let value = self
@@ -1039,6 +1040,46 @@ impl Collection {
         }
     }
 
+    /// Inserts records read from a snapshot file, with their absolute expiry times. Those of several
+    /// shards are inserted side by side on `pool`; without it, or if they are all of one shard, the
+    /// calling thread does it. It never needs the global pool, whose threads may all wait for the load.
+    pub(crate) fn restore_batch(
+        &self,
+        batch: &crate::snapshot::Batch,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<()> {
+        let fields = batch.fields();
+        let mut groups: Vec<(Vec<RecordInput<'_>>, Vec<Option<u64>>)> = Vec::new();
+        groups.resize_with(self.shard_count(), Default::default);
+        let mut before: &[(&str, &[u8])] = &[];
+        for (key, expires_at, range) in batch.records() {
+            let fields = &fields[range];
+            let shard = self.shard_index(key);
+            // Most records have the names of the one before.
+            if !fields.iter().map(|f| f.0).eq(before.iter().map(|f| f.0)) {
+                let known = |(name, _): &(&str, _)| self.inner.names.get(name).is_some();
+                // Only then the lock, which another thread that loads may hold for long.
+                if !fields.iter().all(known) {
+                    self.inner.shards[shard].read().intern_new_names(fields);
+                }
+                before = fields;
+            }
+            groups[shard].0.push((key, fields));
+            groups[shard].1.push(expires_at);
+        }
+        let filled: Vec<_> = (groups.into_iter().enumerate())
+            .filter(|(_, (inputs, _))| !inputs.is_empty())
+            .collect();
+        let load = |(shard, (inputs, expiries)): (usize, (Vec<_>, Vec<_>))| {
+            let outcomes = self.load_inputs(shard, &inputs, &expiries);
+            outcomes.into_iter().collect()
+        };
+        match pool.filter(|_| filled.len() > 1) {
+            Some(pool) => pool.install(|| filled.into_par_iter().try_for_each(load)),
+            None => filled.into_iter().try_for_each(load),
+        }
+    }
+
     /// About how much memory the collection takes: its records, and what only searches use.
     ///
     /// It is an estimate, made when it is asked for from a sample of at most about 1,024 entries
@@ -1548,30 +1589,44 @@ impl Collection {
             .zip(&fields)
             .map(|((_, key, _, _), fields)| (key.as_ref(), fields.as_slice()))
             .collect();
-        let mut shard = self.inner.shards[shard].write();
-        self.remove_due_before_write(&mut shard, self.now());
-        let outcomes = shard.insert_batch(&inputs);
-        // In input order, so for a repeated key the last accepted record's expiry wins.
-        let any_expiry = group
+        let expiries: Vec<_> = group
             .iter()
-            .any(|(_, _, _, expires_at)| expires_at.is_some());
+            .map(|&(_, _, _, expires_at)| expires_at)
+            .collect();
+        let outcomes = self.load_inputs(shard, &inputs, &expiries);
         let mut loaded = 0;
         let mut rejected = Vec::new();
-        for (((position, key, _, expires_at), outcome), fields) in
-            group.iter().zip(outcomes).zip(&fields)
-        {
+        for ((position, key, _, _), outcome) in group.iter().zip(outcomes) {
             match outcome {
-                Ok(()) => {
-                    loaded += 1;
-                    if any_expiry {
-                        shard.set_expiry(key.as_ref(), *expires_at);
-                    }
-                    self.log_put(key.as_ref(), fields, *expires_at);
-                }
+                Ok(()) => loaded += 1,
                 Err(error) => rejected.push((*position, key.as_ref().to_owned(), error)),
             }
         }
         (loaded, rejected)
+    }
+
+    /// Writes `inputs`, all of the shard number `shard`, under a single write lock, each with its expiry
+    /// of `expiries`. Returns one outcome per record.
+    fn load_inputs(
+        &self,
+        shard: usize,
+        inputs: &[RecordInput<'_>],
+        expiries: &[Option<u64>],
+    ) -> Vec<Result<()>> {
+        let mut shard = self.inner.shards[shard].write();
+        self.remove_due_before_write(&mut shard, self.now());
+        let outcomes = shard.insert_batch(inputs);
+        // In input order, so for a repeated key the last accepted record's expiry wins.
+        let any_expiry = expiries.iter().any(Option::is_some);
+        for ((&(key, fields), &expires_at), outcome) in inputs.iter().zip(expiries).zip(&outcomes) {
+            if outcome.is_ok() {
+                if any_expiry {
+                    shard.set_expiry(key, expires_at);
+                }
+                self.log_put(key, fields, expires_at);
+            }
+        }
+        outcomes
     }
 
     /// Gets one result per key in input order, with `None` for a missing record.

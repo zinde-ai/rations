@@ -1439,13 +1439,17 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   may see them until a full sync puts it right. The replica asks for that sync until one begins, and may not lead
   meanwhile: its own replicas would resume after its log and never get those changes. No undo state is kept for a run. Reason: it would cost
   memory and speed on every run, for a case that means damage or a bug.
-- **Decided (picked by Claude, 2026-12-30):** a replica that has not applied every entry its snapshot reflects asks a
-  master of another term for a full sync. Reason: that master may have other entries at those LSNs, which would be
-  skipped as reflected.
-  - The replica decides this when it opens its stream, with the `full_sync` field of the request. Reason: only it knows
-    what its snapshot reflects, the contract stays as it is, and it also works with a master of an older version.
-  - Any other term counts, also one of a master that has all those entries. Reason: the replica cannot tell the two
-    cases apart; an unneeded full sync only costs time, while a wrong resume leaves wrong data.
+- **Decided (picked by Claude, 2027-01-02):** a replica that has not applied every entry its snapshot reflects resumes
+  from a master of another term only if that master took over all of those entries. Else it makes a full sync. Reason:
+  the master may have other entries at those LSNs, which would be skipped as reflected, and only the master can tell.
+  - The replica asks for a full sync and names the newest LSN that its snapshot reflects beside it
+    (`snapshot_reflects_lsn`). Reason: a master of an older version ignores that field and sends the full sync, so pods
+    can be upgraded in any order.
+  - The master resumes in spite of `full_sync` only if the history is the same, the data is of the term it took over
+    from, and both the last applied and the newest reflected LSN are at most the LSN it took over at. Reason: an
+    unneeded full sync only costs time, while a wrong resume leaves wrong data.
+  - The field is 0 if the replica needs a full sync for another reason too, such as an entry that failed or data ahead
+    of its log. Reason: those cases must never resume.
   - It holds until the last of those entries is applied, also after the replica resumed under the old master and
     applied a part of them. Reason: the danger is the same until then.
 - **Decided (picked by Claude, 2026-12-30):** a snapshot written while a replica is resuming keeps what the loaded
@@ -1470,10 +1474,28 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
 - **Decided (picked by Claude, 2026-12-30):** a collection that reflects entries past the LSN of the loaded snapshot
   keeps that snapshot's hash seed and number of shards, whatever `--shards` says. Reason: one LSN per shard is only
   right for the new snapshot if its shards hold the same keys.
-  - Such a collection is indexed one shard at a time, on one CPU. All others get a new seed and are indexed on all
-    CPUs. Reason: only these need it.
-  - With the log on, opening reads the snapshot once more first, to know which collections these are. Reason: the
-    LSNs of the shards are only known there, and reading is small beside indexing.
+  - Any other collection gets the configured number of shards. It keeps the seed too if that is the stored number.
+    Reason: each shard is then filled from one of the file, by one thread, and no thread waits for another.
+- **Decided (picked by Claude, 2027-01-02):** opening a snapshot loads its shards side by side on all CPUs, and the
+  database answers nothing until all is loaded. Reason: a part of the data would give incomplete search results
+  without saying so, and the other pods of the partition answer meanwhile.
+  - Each thread reads and indexes one shard of the file after the other, and there are up to as many as the thread pool has.
+    There is no setting for it. What arrives as a stream (a full sync, a copy of slots, a restore from S3) is still
+    read by one thread.
+  - If the configured number of shards is another one than in the file, records are spread over the shards by a thread
+    pool that exists only for this load. Reason: a program may open databases from the threads of the global pool of
+    `rayon`. If those all wait for a load, a load that needed them would never end.
+  - The file format stays at version 3. Opening first walks the whole file, which finds damage and notes where each
+    shard begins. Reason: older pods must be able to read the file after a rollback, and that walk is small beside
+    indexing. With it, nothing of a damaged file is ever loaded.
+  - The records that are read but not indexed yet have one limit of about 32 MiB for the whole load, not one for each
+    thread. A record larger than that is held by one thread at a time, beside it. Reason: a pod with many CPUs must
+    not need more memory to start than its limit allows.
+  - If a thread fails, the load waits until all have ended, and returns an error, also for a panic. Reason: no thread
+    may still write when the next older snapshot is tried.
+- **Decided (picked by Claude, 2027-01-02):** the speed of opening a snapshot is compared on 4 CPUs of one machine, with
+  the code before and after. Reason: the speeds in the docs are from a cloud VM with 4 CPUs, so a number from another
+  machine alone would prove little. The run with 10,000,000 records is made by hand and is no part of `make test`.
 - **Decided (picked by Claude, 2026-12-30):** a fixed master ends the resume when it starts. The library does not end
   it by itself at a write: a database that writes itself or feeds another one calls `stop_resuming` after `open`.
   Reason: it cannot tell a write of its own from one that belongs to the log it resumes, such as a removal at expiry.

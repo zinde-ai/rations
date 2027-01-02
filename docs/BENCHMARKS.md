@@ -16,6 +16,7 @@ you rely on one, and write the machine and command next to any number you add.
 | `cargo bench -p rations --bench memory` | Live heap per record after a bulk load, and the time and peak of loading a snapshot, from a file and from bytes in memory (counting allocator) | as `queries` |
 | `cargo bench -p rations --bench words` | Memory per record of a `text` field matched by words, against a plain field | |
 | `cargo bench -p rations --bench snapshot_load` | How a snapshot affects concurrent writes and searches | `RATIONS_BENCH_RECORDS`, `RATIONS_BENCH_SECS` |
+| `cargo bench -p rations --bench open_snapshot` | How long a start takes to load a snapshot file: a quiet one, and one written while writes came in | `RATIONS_BENCH_RECORDS` (default 1,000,000) |
 | `cargo bench -p rations-server --bench acks` | Write throughput of `NONE`, `LEADER`, `ALL` (one master, two replicas on loopback) | `RATIONS_BENCH_SECS`, `_CLIENTS` |
 | `cargo bench -p rations-server --bench restore` | Time to rebuild a partition from the object store (network left out) | `RATIONS_BENCH_RECORDS`, `_TAIL` |
 | `cargo bench -p rations-server --bench free_memory` | Giving back the memory of deleted records: the time for a shard, the longest write and read meanwhile, live heap before, at its peak and after | `RATIONS_BENCH_MIB`, `RATIONS_BENCH_SHARDS`, `RATIONS_BENCH_WRITERS` |
@@ -367,25 +368,30 @@ all of the lower peak comes from leaving out the copy.
 | 100,000 | 13.1 MiB | 42.2 MiB | 45.6 MiB | 45.7 MiB | 45.3 MiB | 61.8 MiB |
 | 1,000,000 | 132.2 MiB | 434.3 MiB | 436.6 MiB | 436.4 MiB | 458.3 MiB | 591.5 MiB |
 
-### Reading a snapshot, and loading it
+### Opening a snapshot
 
-Run 2026-12-26 on a 4-vCPU cloud VM (Intel Xeon, 2.30 GHz), 1 M records of the `queries` bench. One thread reads the
-file, checks it and makes records of it; the records are then indexed on all CPUs, a batch at a time. The first
-row is `cargo bench -p rations --bench queries -- open_snapshot/1M`, criterion's middle estimate of three runs. The
-others are from a timer that is not in the repository: 18 rounds that open the file and then only walk it.
+`RATIONS_BENCH_RECORDS=10000000 taskset -c 0-3 cargo bench -p rations --bench open_snapshot`, run 2027-01-02 on a
+desktop PC (Intel Core i5-14400F, 30 GiB of memory, Ubuntu 26.04), limited to 4 CPUs, which are two cores with two
+threads each. 10,000,000 records of the `queries` bench in 16 shards, with the write log on as in a pod; the file is
+in memory (tmpfs). "Written under writes" is the usual snapshot after a crash: writes came in while it was written. "Before"
+is the code that read the file with one thread, and indexed a snapshot written under writes on one CPU. Each
+value is the range of 2 runs before and 3 after.
 
-| Step | Time | Share of the opening in the same round |
-|---|---:|---:|
-| Open the snapshot | 3.20, 3.26, 3.95 s | |
-| Open the snapshot, in the rounds | 2.85 to 4.46 s | |
-| Walk the file and check it, without making records | 0.18 to 0.30 s | 4 to 8% |
-| Walk the file, check it and make the records, in batches as the loading does | 0.53 to 0.83 s | 14 to 22% |
+| Snapshot | Before, seconds | After, seconds | Before, records per second | After, records per second |
+|---|---:|---:|---:|---:|
+| Quiet | 37.7 | 21.3 to 21.4 | 265,000 | 467,000 to 469,000 |
+| Written under writes | 61.5 to 61.9 | 21.4 to 21.6 | 162,000 to 163,000 | 463,000 to 467,000 |
 
-- **Reading takes less than a quarter of the time, so records are not made on several threads.** Even if reading cost
-  nothing, opening would take at most 22% less time, and less than 20% in 17 of the 18 rounds. The opening was slow in
-  15 of them (4.0 to 4.5 s); in the three fast rounds the share was 18 to 22%.
-- Giving back the memory of the records takes one thread another 0.16 to 0.35 s; with that the share would be 18
-  to 28%. It is not in the table, as it is no reading and a loading database does it on all CPUs already.
+- **Each thread reads and indexes whole shards**, so both kinds of snapshot load at the same speed, and no thread waits
+  for the one that reads.
+- **Fewer records load slower per record on these 4 CPUs:** 323,000 per second with 1,000,000 records, 516,000 with
+  4,000,000. On four real cores (`taskset -c 0,2,4,6`) 1,000,000 records load at 528,000 per second.
+- With all 16 threads of this PC 1,000,000 records load at 1,025,000 to 1,090,000 per second; before it was 200,000 (quiet) and
+  155,000 (written under writes).
+- Before it loads anything, opening walks the file once to check it. That took 0.18 to 0.30 s for 1,000,000 records on a
+  4-vCPU cloud VM (Intel Xeon, 2.30 GHz, run 2026-12-26, with a timer that is not in the repository).
+- **Loading with 16 threads needs little memory beside the database:** in the test `snapshot_load_memory` the peak is 2 to 21 MiB above a loaded
+  database of about 250 MiB, and 40 MiB above one of 320 MiB whose records have 20 MiB each.
 
 ## Cluster measurements
 

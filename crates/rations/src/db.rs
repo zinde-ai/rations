@@ -21,6 +21,8 @@ use crate::schema::{FieldNames, FieldType, Schema, DEFAULT_MAX_FIELD_NAMES};
 use crate::snapshot;
 use crate::{Error, Result};
 
+mod load;
+
 /// Settings for a new [`Database`].
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -382,24 +384,14 @@ fn defined_later(sources: &HashMap<String, SnapshotShards>, name: &str, lsn: u64
     definitions.is_some_and(|shards| shards.reflects(lsn, name))
 }
 
-/// The collections of the snapshot in `source` with a shard that reflects entries past its base LSN.
-/// Reads all of it, without loading anything.
-fn reflecting(source: &mut (impl Read + Seek)) -> Result<HashSet<String>> {
-    let mut newest: Vec<(String, u64)> = Vec::new();
-    let base_lsn = snapshot::parse_from(source, false, &mut |event| {
-        match event {
-            snapshot::Event::Collection(header) => newest.push((header.name, 0)),
-            snapshot::Event::Shard(lsn) => {
-                if let Some((_, newest)) = newest.last_mut() {
-                    *newest = lsn.max(*newest);
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    })?;
-    newest.retain(|&(_, lsn)| lsn > base_lsn);
-    Ok(newest.into_iter().map(|(name, _)| name).collect())
+/// Whether a record of a snapshot, which expires at `expires_at`, had expired at `now`, and whether it is
+/// loaded: if it had not, or if the records due after `removal_time` are kept.
+fn at_load(expires_at: Option<u64>, has_fields: bool, now: u64, removal_time: u64) -> (bool, bool) {
+    let due_by = |time| expires_at.is_some_and(|at| at <= time);
+    // Only the key of a record that had expired: it is never stored.
+    let only_key = !has_fields && expires_at == Some(snapshot::EXPIRED_KEY);
+    let expired = due_by(now);
+    (expired, !expired || !only_key && !due_by(removal_time))
 }
 
 /// What a snapshot says about the shards of one collection.
@@ -510,10 +502,12 @@ impl Database {
     /// - If snapshot files exist but none can be loaded, it fails with the error of the
     ///   newest one, normally [`Error::CorruptSnapshot`], and never starts empty.
     ///
-    /// The file is read in pieces, so opening needs little memory beside the database it builds. It
-    /// is read once, and with the log on ([`Config::log_enabled`]) once more before that, to find
-    /// the collections that reflect entries past the base LSN. A checksum is known at the end: what
-    /// was loaded from a damaged file is thrown away before the next older one is tried.
+    /// The file is read twice: first to check all of it, then to load its shards side by side, on as
+    /// many threads as the global pool of `rayon` has. They read it in pieces, and together they hold
+    /// few records that are not indexed yet, so opening needs little memory beside the database it
+    /// builds.
+    /// With another number of shards than in the file, as many threads again help to index. None
+    /// of them is a thread of that pool, so its threads may open databases too.
     ///
     /// The returned database writes a snapshot every [`Config::snapshot_interval`], on
     /// [`snapshot`](Self::snapshot) and on [`close`](Self::close). Writes made after the
@@ -721,9 +715,22 @@ impl Database {
     /// assert!(!Database::new(Config::default()).snapshot_reflects_past(0));
     /// ```
     pub fn snapshot_reflects_past(&self, applied: u64) -> bool {
+        self.snapshot_reflects().is_some_and(|lsn| lsn > applied)
+    }
+
+    /// The newest LSN that the snapshot that [`open`](Self::open) loaded reflects, at least its base
+    /// LSN. `None` without one, and once [`apply_resuming`](Self::apply_resuming) is past that LSN or
+    /// [`stop_resuming`](Self::stop_resuming) was called.
+    ///
+    /// ```
+    /// use rations::db::{Config, Database};
+    ///
+    /// assert_eq!(Database::new(Config::default()).snapshot_reflects(), None);
+    /// ```
+    pub fn snapshot_reflects(&self) -> Option<u64> {
         let recovered = self.recovered.lock();
-        let resume = recovered.as_ref().and_then(|(_, resume)| resume.as_ref());
-        resume.is_some_and(|resume| resume.newest > applied)
+        let (_, resume) = recovered.as_ref()?;
+        resume.as_ref().map(|resume| resume.newest)
     }
 
     /// Ends [`apply_resuming`](Self::apply_resuming)'s skipping of what the loaded snapshot
@@ -741,27 +748,11 @@ impl Database {
         self.clear_marks();
     }
 
-    /// [`load`](Self::load) for a database that the log is applied to afterwards. With the log on,
-    /// the collections that reflect entries past the base LSN get the seed and the number of shards
-    /// of the snapshot, so that each of their shards holds what a loaded one did, and a snapshot
-    /// written before the log gets there can say so ([`mark_reflected`](Self::mark_reflected)). Their
-    /// records are then indexed one shard at a time; those of the others on all CPUs.
-    fn load_to_resume(&self, source: &mut (impl Read + Seek)) -> Result<(u64, Loaded)> {
-        let as_stored = if self.config.log_enabled {
-            reflecting(source)?
-        } else {
-            HashSet::new()
-        };
-        self.load_events(false, &as_stored, |on_event| {
-            snapshot::parse_from(source, true, on_event)
-        })
-    }
-
     /// Loads the snapshot in `source` into this (empty) database, reading it once. After an error
     /// the database holds a part of it, which may be damaged, and must be thrown away. The error is
     /// [`Error::CorruptSnapshot`] whenever the snapshot is damaged, whatever failed first.
     pub(crate) fn load(&self, source: &mut (impl Read + Seek)) -> Result<(u64, Loaded)> {
-        self.load_events(false, &HashSet::new(), |on_event| {
+        self.load_events(false, |on_event| {
             snapshot::parse_from(source, true, on_event)
         })
     }
@@ -900,8 +891,6 @@ impl Database {
     fn load_events(
         &self,
         copy: bool,
-        // The collections that get the snapshot's seed and number of shards.
-        as_stored: &HashSet<String>,
         parse: impl FnOnce(&mut dyn FnMut(snapshot::Event) -> Result<()>) -> Result<u64>,
     ) -> Result<(u64, Loaded)> {
         let _copying = self.copying.snapshot();
@@ -947,25 +936,14 @@ impl Database {
                         current = None;
                         return Ok(());
                     }
-                    let mut schema = Schema::new();
-                    for (name, field_type) in &header.fields {
-                        schema = schema.typed(name, field_type.clone());
-                    }
+                    let schema = header.schema();
                     if let Some(entry) = drop {
                         // Its index may be in the middle of an alter.
                         let collection = self.hold_new(&header.name, schema, entry)?;
                         current = Some((header.name, collection));
                         return Ok(());
                     }
-                    let count = NonZeroUsize::new(header.shards)
-                        .filter(|_| as_stored.contains(&header.name));
-                    let collection = match count {
-                        Some(count) => {
-                            self.create_sharded(&header.name, schema, Some(header.seed), count)
-                        }
-                        None => self.create_collection(&header.name, schema),
-                    }?
-                    .as_logged();
+                    let collection = self.create_collection(&header.name, schema)?.as_logged();
                     sources.insert(
                         header.name.clone(),
                         SnapshotShards {
@@ -976,7 +954,7 @@ impl Database {
                     );
                     current = Some((header.name, collection));
                 }
-                snapshot::Event::Shard(lsn) => {
+                snapshot::Event::Shard { lsn, .. } => {
                     if let Some(source) =
                         current.as_ref().and_then(|(name, _)| sources.get_mut(name))
                     {
@@ -987,19 +965,18 @@ impl Database {
                     let Some((name, _)) = &current else {
                         return Ok(());
                     };
-                    let due_by = |time| record.expires_at.is_some_and(|at| at <= time);
-                    if due_by(now) {
-                        // Only the key of a record that had expired: it is never stored.
-                        let only_key = record.fields.is_empty()
-                            && record.expires_at == Some(snapshot::EXPIRED_KEY);
-                        let kept = !only_key && !due_by(removal_time);
-                        // Not of one that was dropped: the later entries are not about its records.
-                        if sources.contains_key(name) {
-                            expired.insert((name.clone(), record.key.clone()));
-                        }
-                        if !kept {
-                            return Ok(());
-                        }
+                    let (had_expired, loaded) = at_load(
+                        record.expires_at,
+                        !record.fields.is_empty(),
+                        now,
+                        removal_time,
+                    );
+                    // Not of one that was dropped: the later entries are not about its records.
+                    if had_expired && sources.contains_key(name) {
+                        expired.insert((name.clone(), record.key.clone()));
+                    }
+                    if !loaded {
+                        return Ok(());
                     }
                     batch_bytes += record.memory();
                     batch.push(record);
@@ -1449,7 +1426,7 @@ impl Database {
     /// # Ok::<(), rations::Error>(())
     /// ```
     pub fn restore_by_shard(&self, snapshot: impl Read) -> Result<RestoredSnapshot> {
-        let (base_lsn, loaded) = self.load_events(false, &HashSet::new(), |on_event| {
+        let (base_lsn, loaded) = self.load_events(false, |on_event| {
             snapshot::parse_stream(snapshot::Plain(snapshot), on_event)
         })?;
         Ok(RestoredSnapshot { base_lsn, loaded })
@@ -1511,9 +1488,8 @@ impl Database {
         parts: impl IntoIterator<Item = io::Result<SnapshotPart>>,
     ) -> Result<RestoredSnapshot> {
         let source = snapshot::Parts::new(parts.into_iter());
-        let (base_lsn, loaded) = self.load_events(copy, &HashSet::new(), |on_event| {
-            snapshot::parse_stream(source, on_event)
-        })?;
+        let (base_lsn, loaded) =
+            self.load_events(copy, |on_event| snapshot::parse_stream(source, on_event))?;
         Ok(RestoredSnapshot { base_lsn, loaded })
     }
 
@@ -2707,9 +2683,10 @@ mod tests {
         Ok(())
     }
 
-    /// A new seed spreads each batch of a snapshot over the shards, so it is loaded on all CPUs.
+    /// With as many shards as configured each is filled from one of the snapshot. Another number is
+    /// kept only where a later snapshot has to say what each shard reflects.
     #[test]
-    fn only_a_collection_that_reflects_past_the_base_lsn_is_loaded_with_the_stored_shards(
+    fn only_a_collection_that_reflects_past_the_base_lsn_keeps_another_number_of_shards(
     ) -> Result<()> {
         let dir = scratch("seeds");
         let config = Config {
@@ -2740,10 +2717,19 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("snapshot-00000000000000000001.rsnap"), bytes)?;
 
-        let back = Database::open(config)?;
-        assert_ne!(seed(&back, "quiet")?, quiet);
-        assert_eq!(seed(&back, "written")?, written);
-        drop(back);
+        let stored = config.shards_per_collection;
+        let other = stored.saturating_add(1);
+        for configured in [stored, other] {
+            let back = Database::open(Config {
+                shards_per_collection: configured,
+                ..config.clone()
+            })?;
+            assert_eq!(seed(&back, "quiet")? == quiet, configured == stored);
+            assert_eq!(back.collection("quiet")?.shard_count(), configured.get());
+            assert_eq!(seed(&back, "written")?, written);
+            assert_eq!(back.collection("written")?.shard_count(), stored.get());
+            std::mem::forget(back);
+        }
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

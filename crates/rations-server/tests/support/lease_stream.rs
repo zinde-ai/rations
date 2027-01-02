@@ -57,6 +57,7 @@ pub async fn stream_of(
         data_term: node.term(),
         epoch: 0,
         entries_between_shards: true,
+        snapshot_reflects_lsn: 0,
     };
     client.stream(request).await.unwrap().into_inner()
 }

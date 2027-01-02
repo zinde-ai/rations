@@ -677,9 +677,13 @@ shard's read lock (so writes to one shard pause briefly and reads never do). Fil
 temporary name and renamed, have a format version and a checksum per shard, and keep expiry as
 absolute times (records already expired at load are dropped; a snapshot written before a replica has caught up keeps
 their keys, so that with `keep_due` off a change to one of them leaves no part of it after another restart either).
-`Database::open` loads the newest valid snapshot; writes after it are lost on a crash. It reads a file once and drops what it loaded if a
-checksum is wrong; before a record of more than 8 MiB it checks the whole file first, so a damaged length
-does not multiply the memory of a start. A snapshot of the interval that fails is reported
+`Database::open` loads the newest valid snapshot; writes after it are lost on a crash. It checks a whole file
+before it loads anything of it, so nothing of a damaged file ever shows. Then it reads and indexes the shards side
+by side on all CPUs, and returns only when everything is loaded: no read is answered from a part of the data.
+It may be called from any thread, also from all threads of the global pool of `rayon` at once. The
+records that are read but not yet indexed take about 32 MiB at most in all, whatever the number of CPUs; a record
+larger than that is held by one thread at a time, beside it. So a start needs little memory beside the loaded data.
+A snapshot of the interval that fails is reported
 (`Config::snapshot_failed`; the server prints it to stderr) and the next tick tries again; a failed final
 snapshot is silent. `Database::last_snapshot` tells when the newest snapshot was written (after `open`, the
 modification time of the file that was loaded) and the error of the newest try, whoever made it; the next good one
@@ -1203,13 +1207,14 @@ themselves, and a pod that dies meanwhile loses nothing.
   snapshot) and exits with code 1. A stop that was asked for exits with code 0.
 - **Local snapshots** (`--snapshot-dir`, a persistent volume): a restarted pod loads its newest
   snapshot and resumes as a replica from that LSN when its data is a prefix of the master's history,
-  or full-syncs. A snapshot written under writes can reflect entries past that LSN: until the replica has
-  applied all of them, it makes a full sync from a master of another term, which may have other entries
-  there. A snapshot that it writes meanwhile reflects those entries too, so this also holds after another restart,
-  and no entry is applied twice. For that, a collection that is loaded from a snapshot which reflects entries past
+  or full-syncs. A snapshot written under writes can reflect entries past that LSN, where a master of another term
+  may have other entries. Until the replica has applied all of them, it tells such a master how far its snapshot
+  reaches. It resumes only if that master took over all of those entries from the very term that the data is of, in
+  the same history, and its log still holds what the replica lacks. In every other case it makes a full sync, also
+  from a master of an older version, which does not know this. A snapshot that it writes meanwhile reflects those
+  entries too, so this also holds after another restart, and no entry is applied twice. For that, a collection that is loaded from a snapshot which reflects entries past
   its LSN keeps that snapshot's number of shards, also if `--shards` or the CPUs differ now; a restart from a
-  snapshot written without writes meanwhile, as after a clean stop, takes the configured number again. Such a
-  collection is indexed on one CPU, so opening takes longer. A fixed master (no election) writes itself from the
+  snapshot written without writes meanwhile, as after a clean stop, takes the configured number again. A fixed master (no election) writes itself from the
   start: it ends this when it starts, and feeds its replicas from its own log. A program that uses the library
   does the same with `stop_resuming` before it writes or feeds another database. If every pod of a partition was lost, after `--orphan-restore-ms` the first pod
   that restarted from a snapshot leads with its data and the generation rises (reason `restore`),

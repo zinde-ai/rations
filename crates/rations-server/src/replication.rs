@@ -161,7 +161,14 @@ impl pb::replication_server::Replication for ReplicationService {
         // restarted with another history has another epoch. A replica that holds nothing
         // (epoch 0, from the first entry) has no history to mix up.
         let same_history = req.epoch == epoch || (req.epoch == 0 && req.from_lsn <= 1);
-        let full = req.full_sync || !same_history || (req.data_term != term && !shares);
+        let full = if req.full_sync {
+            // Nor if the replica asks for one only because its snapshot reflects entries past what it
+            // has applied, and this master took over all of those too.
+            let reflects = req.snapshot_reflects_lsn;
+            req.epoch != epoch || !shares || reflects == 0 || reflects > base_lsn
+        } else {
+            !same_history || (req.data_term != term && !shares)
+        };
         Ok(self.start_feed(from, full, term, None, req.entries_between_shards))
     }
 
@@ -802,7 +809,8 @@ pub(crate) fn master_uri(master: &str) -> String {
 /// data is a prefix of what the new master took over, else it gets a full sync, T043). While its
 /// data reflects entries past what it has applied
 /// ([`snapshot_reflects_past`](rations::db::Database::snapshot_reflects_past)), it asks a master of
-/// another term for a full sync itself. On a
+/// another term for a full sync itself and tells it how far that is: a master that took all of those
+/// entries over lets it resume all the same. On a
 /// node that is the master, or has no master yet, it waits. Runs until the future is dropped or its task is aborted.
 ///
 /// The waits double from 100 ms to 5 s, each a random time between half and the whole of that, so
@@ -1009,16 +1017,20 @@ async fn session(
     let applied = node.applied_lsn();
     let data_term = node.data_term.load(Ordering::Acquire);
     // A snapshot written under writes reflects entries past the LSN it reaches. A master of another
-    // term may have other entries at those LSNs, which would be skipped as reflected.
-    let other_entries = data_term != target.term && node.db.snapshot_reflects_past(applied);
+    // term may have other entries at those LSNs, which would be skipped as reflected. Only the master
+    // can tell, so it is told how far they go, unless this node needs a full sync anyway.
+    let reflects = node.db.snapshot_reflects();
+    let reflects = reflects.filter(|&lsn| data_term != target.term && lsn > applied);
+    let doubtful = force_full || node.ahead_of_log.load(Ordering::Acquire);
     let mut stream = client
         .stream(pb::ReplicationRequest {
             from_lsn: applied.saturating_add(1),
-            full_sync: force_full || other_entries || node.ahead_of_log.load(Ordering::Acquire),
+            full_sync: doubtful || reflects.is_some(),
             term: target.term,
             data_term,
             epoch: node.epoch.load(Ordering::Acquire),
             entries_between_shards: true,
+            snapshot_reflects_lsn: reflects.filter(|_| !doubtful).unwrap_or(0),
         })
         .await
         .map_err(Failure::connection)?

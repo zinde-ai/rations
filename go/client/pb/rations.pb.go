@@ -12030,8 +12030,15 @@ type ReplicationRequest struct {
 	// tail holds only those after the last shard. Without it (a replica of an older version) every
 	// entry since the start of the snapshot is in the tail, as an older master sends them anyway.
 	EntriesBetweenShards bool `protobuf:"varint,6,opt,name=entries_between_shards,json=entriesBetweenShards,proto3" json:"entries_between_shards,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// The newest LSN that the replica's data reflects, if the only reason for full_sync is that it
+	// started from a snapshot written under writes, which reflects entries past from_lsn, and its data
+	// is of another term. The master may then send the entries from from_lsn on in spite of full_sync:
+	// if epoch is its own, data_term is the term it took over from, and it took over every entry before
+	// from_lsn and up to this LSN. 0 in every other case. A master of an older version ignores it and
+	// sends a full sync.
+	SnapshotReflectsLsn uint64 `protobuf:"varint,7,opt,name=snapshot_reflects_lsn,json=snapshotReflectsLsn,proto3" json:"snapshot_reflects_lsn,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *ReplicationRequest) Reset() {
@@ -12104,6 +12111,13 @@ func (x *ReplicationRequest) GetEntriesBetweenShards() bool {
 		return x.EntriesBetweenShards
 	}
 	return false
+}
+
+func (x *ReplicationRequest) GetSnapshotReflectsLsn() uint64 {
+	if x != nil {
+		return x.SnapshotReflectsLsn
+	}
+	return 0
 }
 
 type ReplicationMessage struct {
@@ -13367,14 +13381,15 @@ const file_rations_v1_rations_proto_rawDesc = "" +
 	"AppliedAck\x12\x17\n" +
 	"\ain_sync\x18\x01 \x01(\bR\x06inSync\x12\x12\n" +
 	"\x04term\x18\x02 \x01(\x04R\x04term\x12#\n" +
-	"\rlease_renewal\x18\x03 \x01(\tR\fleaseRenewal\"\xc9\x01\n" +
+	"\rlease_renewal\x18\x03 \x01(\tR\fleaseRenewal\"\xfd\x01\n" +
 	"\x12ReplicationRequest\x12\x19\n" +
 	"\bfrom_lsn\x18\x01 \x01(\x04R\afromLsn\x12\x1b\n" +
 	"\tfull_sync\x18\x02 \x01(\bR\bfullSync\x12\x12\n" +
 	"\x04term\x18\x03 \x01(\x04R\x04term\x12\x1b\n" +
 	"\tdata_term\x18\x04 \x01(\x04R\bdataTerm\x12\x14\n" +
 	"\x05epoch\x18\x05 \x01(\x04R\x05epoch\x124\n" +
-	"\x16entries_between_shards\x18\x06 \x01(\bR\x14entriesBetweenShards\"\xe1\x02\n" +
+	"\x16entries_between_shards\x18\x06 \x01(\bR\x14entriesBetweenShards\x122\n" +
+	"\x15snapshot_reflects_lsn\x18\a \x01(\x04R\x13snapshotReflectsLsn\"\xe1\x02\n" +
 	"\x12ReplicationMessage\x12B\n" +
 	"\x0esnapshot_chunk\x18\x01 \x01(\v2\x19.rations.v1.SnapshotChunkH\x00R\rsnapshotChunk\x12<\n" +
 	"\fsnapshot_end\x18\x02 \x01(\v2\x17.rations.v1.SnapshotEndH\x00R\vsnapshotEnd\x12/\n" +
