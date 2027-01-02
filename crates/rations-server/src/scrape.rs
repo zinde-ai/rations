@@ -20,6 +20,7 @@ use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
 use opentelemetry_sdk::metrics::Temporality;
 use parking_lot::Mutex;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tonic::codegen::http::{header, Method, Request, Response, StatusCode};
 
 use crate::metrics::{Metrics, MetricsError};
@@ -28,6 +29,10 @@ use crate::Node;
 /// The longest that a connection lasts. Each has one request, so only a client that sends or reads
 /// nothing takes this long.
 const CONNECTION_MAX: Duration = Duration::from_secs(10);
+
+/// The most connections at once. They share the open files and the memory of the process with the gRPC
+/// port, and a few Prometheus servers need far fewer.
+const CONNECTIONS_MAX: usize = 32;
 
 /// How long to wait when no connection can be accepted, as when the process has too many files open.
 const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
@@ -88,11 +93,16 @@ impl ScrapePort {
     }
 }
 
-/// Answers every connection in a task of its own, so that none waits for another.
+/// Answers every connection in a task of its own, so that none waits for another. One more than
+/// [`CONNECTIONS_MAX`] is closed at once: if it waited, silent clients could queue up for minutes.
 async fn accept(listener: TcpListener, source: Arc<OnceLock<Source>>) {
+    let places = Arc::new(Semaphore::new(CONNECTIONS_MAX));
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             tokio::time::sleep(ACCEPT_AGAIN).await;
+            continue;
+        };
+        let Ok(place) = Arc::clone(&places).try_acquire_owned() else {
             continue;
         };
         let source = Arc::clone(&source);
@@ -103,6 +113,8 @@ async fn accept(listener: TcpListener, source: Arc<OnceLock<Source>>) {
                 .serve_connection(TokioIo::new(stream), service);
             // A client that goes away is no error of ours.
             let _ = tokio::time::timeout(CONNECTION_MAX, connection).await;
+            // By now the connection is closed.
+            drop(place);
         });
     }
 }
