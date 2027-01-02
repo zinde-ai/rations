@@ -1123,10 +1123,10 @@ What happens when a master pod dies (chart defaults: lease 2 s, renewed every 0.
    one from an older history does a **full sync** and is not ready until it ends; `REPLICA_OK` reads on
    it get `UNAVAILABLE` and `ALL` writes fail with `NOT_ENOUGH_REPLICAS` until `minInsyncReplicas`
    replicas are back.
-   A pod that restarted from a snapshot written under writes, the usual case after a crash, resumes too if the
-   new master took over every entry that the snapshot reflects. It does a full sync if the snapshot reflects
-   even one entry more, if there was a second failover while the pod was away, or if the new master is of an
-   older version.
+   A pod that restarted from a snapshot written under writes, the usual case after a crash, resumes from the log
+   if the new master took over every entry that the snapshot reflects, and its log still holds the entries the pod
+   lacks. It does a full sync if the snapshot reflects even one entry more, if the new master belongs to another
+   history or is of a later term than the one it took over from, or if the new master is of an older version.
    It drops its own data as soon as the full sync begins, so if the master dies meanwhile it cannot take
    over: that takes another pod that was in sync.
 4. The replacement pod does a full sync (or resumes from its local snapshot).

@@ -1479,14 +1479,14 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
 - **Decided (picked by Claude, 2027-01-02):** opening a snapshot loads its shards side by side on all CPUs, and the
   database answers nothing until all is loaded. Reason: a part of the data would give incomplete search results
   without saying so, and the other pods of the partition answer meanwhile.
-  - Each thread reads and indexes one shard of the file after the other, and there are as many as the thread pool has.
+  - Each thread reads and indexes one shard of the file after the other, and there are up to as many as the thread pool has.
     There is no setting for it. What arrives as a stream (a full sync, a copy of slots, a restore from S3) is still
     read by one thread.
   - The file format stays at version 3. Opening first walks the whole file, which finds damage and notes where each
     shard begins. Reason: older pods must be able to read the file after a rollback, and that walk is small beside
     indexing. With it, nothing of a damaged file is ever loaded.
   - The records that are read but not indexed yet have one limit of about 32 MiB for the whole load, not one for each
-    thread, and a record larger than a thread's part is held by one thread at a time. Reason: a pod with many CPUs must
+    thread. A record larger than that is held by one thread at a time, beside it. Reason: a pod with many CPUs must
     not need more memory to start than its limit allows.
   - If a thread fails, the load waits until all have ended, and returns an error, also for a panic. Reason: no thread
     may still write when the next older snapshot is tried.

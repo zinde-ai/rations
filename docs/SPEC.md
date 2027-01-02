@@ -680,8 +680,9 @@ their keys, so that with `keep_due` off a change to one of them leaves no part o
 `Database::open` loads the newest valid snapshot; writes after it are lost on a crash. It checks a whole file
 before it loads anything of it, so nothing of a damaged file ever shows. Then it reads and indexes the shards side
 by side on all CPUs, and returns only when everything is loaded: no read is answered from a part of the data. The
-records that are read but not yet indexed take about 32 MiB at most, whatever the number of CPUs; a record larger
-than a thread's part of that is held by one thread at a time. So a start needs little memory beside the loaded data. A snapshot of the interval that fails is reported
+records that are read but not yet indexed take about 32 MiB at most in all, whatever the number of CPUs; a record
+larger than that is held by one thread at a time, beside it. So a start needs little memory beside the loaded data.
+A snapshot of the interval that fails is reported
 (`Config::snapshot_failed`; the server prints it to stderr) and the next tick tries again; a failed final
 snapshot is silent. `Database::last_snapshot` tells when the newest snapshot was written (after `open`, the
 modification time of the file that was loaded) and the error of the newest try, whoever made it; the next good one
@@ -1209,8 +1210,8 @@ themselves, and a pod that dies meanwhile loses nothing.
   may have other entries. Until the replica has applied all of them, it tells such a master how far its snapshot
   reaches. It resumes only if that master took over all of those entries from the very term that the data is of, in
   the same history, and its log still holds what the replica lacks. In every other case it makes a full sync, also
-  from a master of an older version, which does not know this. A snapshot that it writes meanwhile reflects those entries too, so this also holds after another restart,
-  and no entry is applied twice. For that, a collection that is loaded from a snapshot which reflects entries past
+  from a master of an older version, which does not know this. A snapshot that it writes meanwhile reflects those
+  entries too, so this also holds after another restart, and no entry is applied twice. For that, a collection that is loaded from a snapshot which reflects entries past
   its LSN keeps that snapshot's number of shards, also if `--shards` or the CPUs differ now; a restart from a
   snapshot written without writes meanwhile, as after a clean stop, takes the configured number again. A fixed master (no election) writes itself from the
   start: it ends this when it starts, and feeds its replicas from its own log. A program that uses the library

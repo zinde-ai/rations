@@ -379,8 +379,8 @@ value is the range of 2 runs before and 3 after.
 
 | Snapshot | Before, seconds | After, seconds | Before, records per second | After, records per second |
 |---|---:|---:|---:|---:|
-| Quiet | 37.7 | 21.3 to 21.4 | 265,000 | 468,000 to 470,000 |
-| Written under writes | 61.5 to 61.9 | 21.4 to 21.6 | 162,000 to 163,000 | 462,000 to 468,000 |
+| Quiet | 37.7 | 21.3 to 21.4 | 265,000 | 467,000 to 469,000 |
+| Written under writes | 61.5 to 61.9 | 21.4 to 21.6 | 162,000 to 163,000 | 463,000 to 467,000 |
 
 - **Each thread reads and indexes whole shards**, so both kinds of snapshot load at the same speed, and no thread waits
   for the one that reads.
