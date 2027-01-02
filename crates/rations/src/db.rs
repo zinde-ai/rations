@@ -506,6 +506,8 @@ impl Database {
     /// many threads as the global pool of `rayon` has. They read it in pieces, and together they hold
     /// few records that are not indexed yet, so opening needs little memory beside the database it
     /// builds.
+    /// With another number of shards than in the file, as many threads again help to index. None
+    /// of them is a thread of that pool, so its threads may open databases too.
     ///
     /// The returned database writes a snapshot every [`Config::snapshot_interval`], on
     /// [`snapshot`](Self::snapshot) and on [`close`](Self::close). Writes made after the

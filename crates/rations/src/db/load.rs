@@ -41,6 +41,9 @@ struct Work<'a, S> {
     turn: Mutex<()>,
     /// The records that a thread reads before it indexes them take about this much at most.
     share: usize,
+    /// For records that go to other shards than in the file. Not the global pool: its threads may be
+    /// the callers that wait for this load.
+    pool: Option<rayon::ThreadPool>,
     now: u64,
     removal_time: u64,
 }
@@ -62,6 +65,7 @@ impl Database {
         let _copying = self.copying.snapshot();
         let stored = snapshot::scan(source)?;
         let mut collections = Vec::with_capacity(stored.collections.len());
+        let mut spread = false;
         for of_file in &stored.collections {
             let (header, shards) = (&of_file.header, &of_file.shards);
             let configured = self.config.shards_per_collection;
@@ -71,7 +75,10 @@ impl Database {
             });
             let (seed, count) = match count {
                 Some(count) => (Some(header.seed), count),
-                None => (None, configured),
+                None => {
+                    spread = true;
+                    (None, configured)
+                }
             };
             let collection = self.create_sharded(&header.name, header.schema(), seed, count)?;
             collection.set_logged(false);
@@ -87,7 +94,13 @@ impl Database {
                 })
             })
             .collect();
-        let threads = rayon::current_num_threads().min(jobs.len()).max(1);
+        let cpus = rayon::current_num_threads();
+        let threads = cpus.min(jobs.len()).max(1);
+        let pool = (spread && cpus > 1).then(|| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(cpus);
+            // If the system refuses more threads, those that read index too.
+            pool.thread_name(|_| "rations-index".into()).build().ok()
+        });
         let now = to_millis(self.config.clock.now());
         let work = Work {
             stored: &stored,
@@ -97,6 +110,7 @@ impl Database {
             source: Mutex::new(source),
             turn: Mutex::new(()),
             share: (UNINDEXED_BYTES / threads).min(LOAD_BATCH_BYTES),
+            pool: pool.flatten(),
             now,
             removal_time: self.due.removal_time(now),
         };
@@ -193,7 +207,7 @@ impl<S: Read + Seek + Send> Work<'_, S> {
                     batch.drop_last();
                 }
             }
-            job.collection.restore_batch(&batch)?;
+            job.collection.restore_batch(&batch, self.pool.as_ref())?;
             batch.clear(self.share);
             reader.give_up_turn();
         }

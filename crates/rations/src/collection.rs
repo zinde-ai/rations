@@ -1040,9 +1040,14 @@ impl Collection {
         }
     }
 
-    /// Inserts records read from a snapshot file, with their absolute expiry times. If they are all of
-    /// one shard, which several threads can then fill side by side, the calling thread does it.
-    pub(crate) fn restore_batch(&self, batch: &crate::snapshot::Batch) -> Result<()> {
+    /// Inserts records read from a snapshot file, with their absolute expiry times. Those of several
+    /// shards are inserted side by side on `pool`; without it, or if they are all of one shard, the
+    /// calling thread does it. It never needs the global pool, whose threads may all wait for the load.
+    pub(crate) fn restore_batch(
+        &self,
+        batch: &crate::snapshot::Batch,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<()> {
         let fields = batch.fields();
         let mut groups: Vec<(Vec<RecordInput<'_>>, Vec<Option<u64>>)> = Vec::new();
         groups.resize_with(self.shard_count(), Default::default);
@@ -1062,20 +1067,16 @@ impl Collection {
             groups[shard].0.push((key, fields));
             groups[shard].1.push(expires_at);
         }
-        let mut filled: Vec<_> = (groups.into_iter().enumerate())
+        let filled: Vec<_> = (groups.into_iter().enumerate())
             .filter(|(_, (inputs, _))| !inputs.is_empty())
             .collect();
         let load = |(shard, (inputs, expiries)): (usize, (Vec<_>, Vec<_>))| {
             let outcomes = self.load_inputs(shard, &inputs, &expiries);
             outcomes.into_iter().collect()
         };
-        match filled.pop() {
-            Some(only) if filled.is_empty() => load(only),
-            Some(last) => {
-                filled.push(last);
-                filled.into_par_iter().try_for_each(load)
-            }
-            None => Ok(()),
+        match pool.filter(|_| filled.len() > 1) {
+            Some(pool) => pool.install(|| filled.into_par_iter().try_for_each(load)),
+            None => filled.into_iter().try_for_each(load),
         }
     }
 

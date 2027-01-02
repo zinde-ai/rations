@@ -679,7 +679,8 @@ absolute times (records already expired at load are dropped; a snapshot written 
 their keys, so that with `keep_due` off a change to one of them leaves no part of it after another restart either).
 `Database::open` loads the newest valid snapshot; writes after it are lost on a crash. It checks a whole file
 before it loads anything of it, so nothing of a damaged file ever shows. Then it reads and indexes the shards side
-by side on all CPUs, and returns only when everything is loaded: no read is answered from a part of the data. The
+by side on all CPUs, and returns only when everything is loaded: no read is answered from a part of the data.
+It may be called from any thread, also from all threads of the global pool of `rayon` at once. The
 records that are read but not yet indexed take about 32 MiB at most in all, whatever the number of CPUs; a record
 larger than that is held by one thread at a time, beside it. So a start needs little memory beside the loaded data.
 A snapshot of the interval that fails is reported

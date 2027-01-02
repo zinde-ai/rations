@@ -1482,6 +1482,9 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   - Each thread reads and indexes one shard of the file after the other, and there are up to as many as the thread pool has.
     There is no setting for it. What arrives as a stream (a full sync, a copy of slots, a restore from S3) is still
     read by one thread.
+  - If the configured number of shards is another one than in the file, records are spread over the shards by a thread
+    pool that exists only for this load. Reason: a program may open databases from the threads of the global pool of
+    `rayon`. If those all wait for a load, a load that needed them would never end.
   - The file format stays at version 3. Opening first walks the whole file, which finds damage and notes where each
     shard begins. Reason: older pods must be able to read the file after a rollback, and that walk is small beside
     indexing. With it, nothing of a damaged file is ever loaded.
