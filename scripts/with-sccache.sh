@@ -9,6 +9,10 @@
 set -euo pipefail
 [ $# -gt 0 ] || { echo "usage: scripts/with-sccache.sh <command> [argument...]" >&2; exit 2; }
 
+# sccache cannot cache crates that are built incrementally, and the incremental data of all the test executables takes
+# many GB in each worktree. Set CARGO_INCREMENTAL=1 to have it anyway.
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+
 if [ ! -w "${TMPDIR:-/tmp}" ]; then
   TMPDIR="$(cd "$(dirname "$0")/.." && pwd)/target/tmp"
   export TMPDIR
