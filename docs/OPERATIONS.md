@@ -1537,8 +1537,11 @@ spec:
   names the Prometheus (see [Install](#install)).
 - **While a pod starts and loads its snapshot** it answers 503, so `up` is 0 for it. Another path gets 404 and another
   method 405.
-- **A client that sends nothing or does not read** holds up nobody else. Each connection has one request and
-  ends after at most 10 s.
+- **A client that sends nothing or does not read** holds up no call, and no other scrape while fewer than 32 connections
+  to the port are open. Each connection has one request and ends after at most 10 s.
+- **A pod holds at most 32 connections to the port at once**, and no setting changes that. It closes each further one at
+  once without an answer. While others hold all 32, the scrapes of Prometheus fail too and `up` is 0, but calls over gRPC
+  go on. Let only Prometheus reach the port, with `networkPolicy.allowMetricsFrom`.
 - **The controller** of `autoGrow` has no metrics.
 
 ### What is measured

@@ -1684,6 +1684,16 @@ A decision that stops holding is deleted or rewritten, not kept beside its repla
   would then report once more what is gone, such as the lag of a replica after a failover.
 - **Decided (picked by Claude, 2027-01-02):** a connection to the metrics port has one request and ends after at most 10 s, which is
   the usual time limit of a scrape, so that silent clients do not pile up.
+- **Decided (picked by Claude, 2027-01-02):** the metrics port of a pod holds at most 32 connections at once. A scrape is
+  short and only a few Prometheus servers ask at once, so this leaves much room, and it is small next to the open files
+  that the port shares with gRPC.
+- **Decided (picked by Claude, 2027-01-02):** the 32 is a constant in the code, like the 10 s, and not a setting. Nobody
+  needs another number so far.
+- **Decided (picked by Claude, 2027-01-02):** a connection above the 32 is closed at once without an HTTP answer. If it
+  waited, a queue of silent clients could block the port for minutes, as each 32 of them may take 10 s. A 503 would take
+  more work and time for each connection that is too many, which is what the limit should avoid.
+- **Decided (picked by Claude, 2027-01-02):** while others hold all 32 places, scrapes fail too. The limit protects the
+  server and its calls and keeps no place for Prometheus. Who may reach the port is for the NetworkPolicy to say.
 - **Decided (picked by Claude, 2027-01-02):** `--metrics-listen` with the port of `--listen` stops the start and says so. The error
   would otherwise name only the other one.
 

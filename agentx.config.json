@@ -36,10 +36,8 @@
       "large"
     ],
     "maxChangedLines": null,
-    "newDependencies": false,
-    "alwaysAsk": [
-      "deploy/**"
-    ]
+    "newDependencies": true,
+    "alwaysAsk": []
   },
   "models": {
     "spec": "opus",
