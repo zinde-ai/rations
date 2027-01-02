@@ -342,7 +342,7 @@ function datasetsPreview() {
   if (none || currentPage !== "datasets") return;
   const { editor } = datasetsPage;
   const fields = editor.rows.map((row, i) => labFieldBody(row, i + 1, editor.analyzers()).field).filter(Boolean);
-  datasetsPage.preview({ fields }, fields.flatMap(labFieldReads), datasetsWhole("ds-new-seed", 0, Infinity));
+  datasetsPage.preview({ fields, language: $("ds-new-language").value }, fields.flatMap(labFieldReads), datasetsWhole("ds-new-seed", 0, Infinity));
 }
 
 /** Opens a tab of the form: "fields" or "data". The name, the prefixes and the fields are the same in both. */
@@ -546,7 +546,7 @@ function datasetsNewCard() {
           el("input", { type: "number", id: "ds-new-priority", placeholder: "0", step: "1", inputmode: "numeric", "aria-describedby": "ds-new-problem" }),
           el("span", { class: "hint sl-note" }, "When several indexes on the prefix can answer a search, “Choose automatically” takes the highest. It cannot be changed later.")),
         el("label", {}, "Language",
-          el("select", { id: "ds-new-language" }, ANALYZER_LANGUAGES.map((name) => el("option", { value: name, selected: name === "english" }, name))),
+          el("select", { id: "ds-new-language", onchange: datasetsPreview }, ANALYZER_LANGUAGES.map((name) => el("option", { value: name, selected: name === "english" }, name))),
           el("span", { class: "hint sl-note" }, "The analyzer of every text field that names none, also of one added later. It cannot be changed later."))),
       el("p", { class: "hint", id: "ds-new-note", role: "status", hidden: true }),
       el("h4", { class: "sl-sub" }, "Fields"),

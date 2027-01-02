@@ -3,8 +3,10 @@
 //! `POST /api/datasets/generate/preview` takes `{"index": "movies", "seed": 1}` and answers
 //! `{"rows": [{"title": "..."}, ...]}`, the rows 0 to 4 of that seed. It writes nothing. For an
 //! index that is not made yet it takes the fields themselves, in the shape of
-//! `POST /api/lab/indexes`: `{"fields": [{"name": "title", "type": "text"}], "seed": 1}`. Both or
-//! neither of `index` and `fields`, or no field at all, is a 400.
+//! `POST /api/lab/indexes`: `{"fields": [{"name": "title", "type": "text"}], "seed": 1}`, and the
+//! `language` that the index will have (absent or empty: `english`), so that the rows are those that
+//! `load` writes later. Both or neither of `index` and `fields`, no field at all, or a `language`
+//! beside an `index`, is a 400.
 //!
 //! `POST /api/datasets/generate/load` takes
 //! `{"index": "movies", "prefix": "movies:", "count": 1000, "seed": 1, "background": null}` and
@@ -511,6 +513,8 @@ pub struct PreviewBody {
     /// The fields themselves, instead of an index.
     #[serde(deserialize_with = "crate::lab::optional_objects")]
     pub fields: Option<Vec<FieldJson>>,
+    /// The language of the index that will have the `fields`; absent or empty means english.
+    pub language: String,
     /// The seed of the generator (default 1).
     pub seed: Option<u64>,
 }
@@ -596,15 +600,40 @@ fn prefix_for(prefixes: Vec<String>, asked: Option<String>) -> LabResult<String>
     Err(DataError::Bad(problem))
 }
 
+/// Gives `fields` the analyzers that the server shows for them in an index with this `language`: a text
+/// field that is indexed and does not say how it is analyzed has that of the language. In English the
+/// server shows none.
+fn give_language(fields: &mut [FieldJson], language: &str) {
+    let language = language.to_ascii_lowercase();
+    if language.is_empty() || language == "english" {
+        return;
+    }
+    let plain = |field: &&mut FieldJson| {
+        field.kind.as_deref() == Some("text")
+            && field.analyzer.is_none()
+            && field.languages.is_empty()
+            && !field.no_stem
+            && !field.no_index
+    };
+    for field in fields.iter_mut().filter(plain) {
+        field.analyzer = Some(language.clone());
+    }
+}
+
 async fn preview(State(service): Svc, body: Bytes) -> LabResult<Json<Value>> {
     let body: PreviewBody = parse_body(&body)?;
     let rows = match (body.index, body.fields) {
+        (Some(_), None) if !body.language.is_empty() => {
+            let text = "language goes with fields: an index has its own";
+            return Err(DataError::Bad(text.into()));
+        }
         (Some(index), None) => rows_of(&service, &index).await?.0,
         (None, Some(fields)) if fields.is_empty() => {
             return Err(DataError::Bad("fields must not be empty".into()))
         }
-        (None, Some(fields)) => {
+        (None, Some(mut fields)) => {
             fields_to_pb(&fields)?;
+            give_language(&mut fields, &body.language);
             Rows::new(&fields)
         }
         _ => return Err(DataError::Bad("give either index or fields".into())),

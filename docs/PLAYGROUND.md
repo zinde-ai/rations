@@ -455,7 +455,7 @@ The pages Datasets, Documents, Search, Aggregate and Suggestions call these rout
 | `POST /api/datasets/preview-drop` | what a drop would remove, and the other datasets it touches; nothing written (`ListKeys`) |
 | `POST /api/datasets/drop` | drops the indexes of a dataset and deletes its keys (`DropIndex`, `ListKeys`, `DeleteKeys`) |
 | `GET /api/datasets/examples` | the ready schemas, each as a body for `POST /api/lab/indexes` |
-| `POST /api/datasets/generate/preview` | the first five sample rows for an index (`index`), or for the `fields` of one that is not made yet; nothing written (`GetIndex`) |
+| `POST /api/datasets/generate/preview` | the first five sample rows for an index (`index`), or for the `fields` and the `language` of one that is not made yet; nothing written (`GetIndex`) |
 | `POST /api/datasets/generate/load` | writes sample rows after those there are (`GetIndex`, `ListKeys`, `HashSetMany`) |
 | `POST /api/datasets/generate/churn` | changes, adds and deletes rows with numbered keys (`GetIndex`, `ListKeys`, `HashSetMany`, `DeleteKeys`) |
 | `POST /api/datasets/import/preview` | reads a CSV or JSON text: its first rows, its errors and suggested fields; nothing written (no call) |

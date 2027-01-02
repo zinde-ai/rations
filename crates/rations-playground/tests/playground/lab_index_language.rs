@@ -79,6 +79,9 @@ fn the_form_has_a_choice_for_the_language() {
     let near: String = select.chars().take(500).collect();
     assert!(near.contains("\"english\""), "{near}");
     assert!(script.contains("$(\"ds-new-language\").value"));
+    // The sample rows follow the choice, and are drawn again when it changes.
+    assert!(near.contains("onchange: datasetsPreview"), "{near}");
+    assert!(script.contains("preview({ fields, language: $(\"ds-new-language\").value }"));
     // `OPTIONS` says that the page has this option.
     let coverage = include_str!("coverage.rs");
     assert!(coverage.contains("(\"CreateIndexRequest.language\", Body(\"language\")),"));
